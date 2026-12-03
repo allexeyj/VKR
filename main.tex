@@ -1,0 +1,42 @@
+\documentclass{includes/Thesis}
+
+\usepackage{amsmath,amssymb}
+\urlstyle{same}
+\brokenpenalty=10000
+\hypersetup{
+    pdftitle={Сопоставление дивергенции потока с другими мерами важности слоёв},
+    pdfauthor={Шатурный Алексей Давыдович}
+}
+
+\begin{document}
+
+\begin{center}
+    {\Large\bfseries Сопоставление дивергенции потока\par
+    с другими мерами важности слоёв\par}
+    \medskip
+    Шатурный Алексей Давыдович
+\end{center}
+
+\tableofcontents
+\clearpage
+
+\phantomsection
+\addcontentsline{toc}{section}{Введение}
+\section*{Введение}
+\input{parts/intro}
+
+\clearpage
+\section{Постановка задачи}
+\input{parts/problem}
+
+\clearpage
+\phantomsection
+\addcontentsline{toc}{section}{Список использованных источников}
+\renewcommand\refname{Список использованных источников}
+\makeatletter\renewcommand\@biblabel[1]{#1.}\makeatother
+\begin{hyphenrules}{english}
+\small\raggedright
+\input{parts/bibliography}
+\end{hyphenrules}
+
+\end{document}
