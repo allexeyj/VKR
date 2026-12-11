@@ -1,22 +1,96 @@
-В этой главе описано, как устроен трансформер и почему из него можно убирать блоки, какими способами вообще сжимают языковые модели, какие работы посвящены удалению блоков, какие меры важности блоков предложены и как их проверяют. В конце главы сформулирован вопрос, который остаётся открытым и решается в работе.
+В~этой главе описано, как устроен трансформер и~почему из него можно убирать блоки, какими способами вообще сжимают языковые модели, какие работы посвящены удалению блоков, какие меры важности блоков предложены и~как их проверяют. В~конце главы сформулирован вопрос, который остаётся открытым и~решается в~работе.
 
+\FloatBarrier
 \subsection{Как устроена языковая модель}
 
-\textbf{Токены и представления.}
-Языковая модель получает на вход текст, разбитый на токены --- слова или части слов. Каждый токен превращается в вектор длины $d$ (эмбеддинг). Фрагмент из $n$ токенов поэтому становится матрицей $H_0$ размера $n\times d$: по строке на токен. У моделей этой работы $d$ равно 768 (GPT-2 Small), 960 (SmolLM2-360M) и 1024 (Pythia-410M).
+\textbf{Токены и~представления.}
+Языковая модель получает на вход текст, разбитый на токены~--- слова или части слов. Все токены берутся из словаря $\mathcal V$, и~каждый превращается в~вектор длины $d$ (эмбеддинг): это строка обучаемой матрицы $E\in\mathbb R^{|\mathcal V|\times d}$ с~номером токена. Фрагмент из $n$ токенов $x_1,\dots,x_n$ поэтому становится матрицей
+\begin{equation}
+H_0 = \begin{pmatrix} E[x_1]\\ \vdots\\ E[x_n]\end{pmatrix}\in\mathbb R^{n\times d},
+\label{eq:emb}
+\end{equation}
+по строке на токен. Размер $d$ у~моделей этой работы равен 768 у~GPT-2 Small, 960 у~SmolLM2-360M и~1024 у~Pythia-410M, а~в~словаре у~каждой около 50 тысяч токенов.
 
 \textbf{Блоки.}
 Дальше матрицу по очереди обрабатывают $L$ блоков трансформера~\cite{vaswani2017attention}:
 \[
 H_\ell = B_\ell(H_{\ell-1}),\qquad \ell = 1,\dots,L.
 \]
-Каждый блок сохраняет размер матрицы и меняет только её значения. Строку $t$ матрицы $H_\ell$ обозначим $h_{\ell,t}$ --- это вектор токена $t$ после блока $\ell$. После последнего блока вектор каждой позиции нормализуется и умножается на выходную матрицу. Получаются логиты --- по числу на каждый токен словаря. После softmax они дают распределение вероятностей следующего токена.
+Каждый блок сохраняет размер матрицы $n\times d$ и~меняет только её значения. Строку $t$ матрицы $H_\ell$ обозначим $h_{\ell,t}$~--- это вектор токена $t$ после блока $\ell$.
+
+\textbf{Выход модели.}
+После последнего блока вектор каждой позиции нормализуется и~умножается на выходную матрицу $W_U\in\mathbb R^{d\times|\mathcal V|}$. Получаются логиты~--- по числу на каждый токен словаря:
+\begin{equation}
+z_t = \mathrm{Norm}(h_{L,t})\,W_U\in\mathbb R^{|\mathcal V|}.
+\label{eq:logits}
+\end{equation}
+Функция softmax превращает логиты в~распределение вероятностей следующего токена:
+\begin{equation}
+p(x_{t+1}=k\mid x_1,\dots,x_t) = \mathrm{softmax}(z_t)_k = \frac{e^{z_{t,k}}}{\sum_{j\in\mathcal V} e^{z_{t,j}}},\qquad k\in\mathcal V.
+\label{eq:softmax}
+\end{equation}
+Экспонента делает все числа положительными, а~деление на сумму делает их сумму равной единице. Чем больше логит токена по сравнению с~остальными, тем выше его вероятность. В~GPT-2 и~SmolLM2 выходная матрица~--- это транспонированная матрица эмбеддингов, $W_U=E^\top$, а~в~Pythia это отдельная матрица.
 
 \textbf{Что внутри блока.}
-Блок состоит из двух частей. Внимание (attention) смешивает информацию между токенами: вектор позиции $t$ получает взвешенную сумму векторов предыдущих позиций, а веса зависят от того, насколько позиции «подходят» друг другу. Причинная маска запрещает смотреть на будущие токены, поэтому предсказание на позиции $t$ зависит только от токенов $x_1,\dots,x_t$. Полносвязная подсеть (MLP) обрабатывает каждый токен отдельно: это два линейных слоя с нелинейностью между ними. Внимание отвечает за связи между словами, MLP --- за преобразование каждого вектора по отдельности.
+Блок состоит из двух частей: внимания (attention) и~полносвязной подсети (MLP). Внимание смешивает информацию между токенами, MLP обрабатывает каждый токен отдельно.
+
+\textbf{Внимание.}
+Пусть $X\in\mathbb R^{n\times d}$~--- вход внимания. Из каждой строки получаются три вектора: запрос (query), ключ (key) и~значение (value),
+\[
+Q = XW_Q,\qquad K = XW_K,\qquad V = XW_V,
+\]
+где $W_Q, W_K, W_V\in\mathbb R^{d\times d_h}$~--- обучаемые матрицы, а~$d_h$~--- размер головы. Затем для каждой пары позиций считается, насколько они «подходят» друг другу, и~строки нормируются softmax:
+\begin{equation}
+\alpha = \mathrm{softmax}\Bigl(\frac{QK^\top}{\sqrt{d_h}} + M\Bigr),\qquad
+M_{ts} = \begin{cases}0, & s\le t,\\ -\infty, & s>t.\end{cases}
+\label{eq:attn-weights}
+\end{equation}
+Softmax здесь берётся по каждой строке отдельно, поэтому $\alpha_{ts}\ge0$ и~$\sum_s \alpha_{ts}=1$. Выход головы на позиции $t$~--- взвешенная сумма значений:
+\[
+\mathrm{head}(X)_t = \sum_{s\le t}\alpha_{ts}\,v_s,
+\]
+где $v_s$~--- строка $s$ матрицы $V$. Матрица $M$~--- каузальная маска (causal mask, рис.~\ref{fig:mask}). Из-за $-\infty$ веса будущих позиций после softmax равны нулю, поэтому вектор позиции $t$ и~предсказание на ней зависят только от токенов $x_1,\dots,x_t$. Деление на $\sqrt{d_h}$ не даёт скалярным произведениям расти с~размером головы, иначе softmax почти всегда отдавал бы весь вес одной позиции.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.65]
+\foreach \row in {1,...,5} {
+  \foreach \col in {1,...,5} {
+    \ifnum\col>\row
+      \draw (\col-1,-\row) rectangle (\col,-\row+1);
+      \node[font=\scriptsize] at (\col-0.5,-\row+0.5) {$-\infty$};
+    \else
+      \draw[fill=gray!30] (\col-1,-\row) rectangle (\col,-\row+1);
+      \node[font=\scriptsize] at (\col-0.5,-\row+0.5) {$0$};
+    \fi
+  }
+  \node[font=\small] at (-0.5,-\row+0.5) {$\row$};
+  \node[font=\small] at (\row-0.5,0.5) {$\row$};
+}
+\node[font=\small] at (2.5,1.2) {$s$};
+\node[font=\small] at (-1.2,-2.5) {$t$};
+\end{tikzpicture}
+\caption{Каузальная маска $M$ для фрагмента из пяти токенов. Строка $t$~--- позиция, которая смотрит, столбец $s$~--- позиция, на которую она смотрит. В~закрашенных клетках $s\le t$, и~внимание разрешено}
+\label{fig:mask}
+\end{figure}
+
+В~модели несколько голов со своими матрицами $W_Q, W_K, W_V$. Их выходы конкатенируются, то есть склеиваются по столбцам, и~умножаются на ещё одну матрицу:
+\begin{equation}
+\mathrm{Attn}(X) = \bigl[\mathrm{head}_1(X),\dots,\mathrm{head}_m(X)\bigr]\,W_O,\qquad W_O\in\mathbb R^{m d_h\times d}.
+\label{eq:attn}
+\end{equation}
+Во всех трёх моделях этой работы $d_h=64$ и~$m d_h = d$.
+
+\textbf{Полносвязная подсеть.}
+MLP применяется к~каждой строке отдельно, то есть к~каждому токену. Это два линейных слоя с~нелинейностью $\varphi$ между ними:
+\begin{equation}
+\mathrm{MLP}(h) = \varphi(hW_1 + b_1)\,W_2 + b_2,\qquad W_1\in\mathbb R^{d\times d_{\mathrm{ff}}},\quad W_2\in\mathbb R^{d_{\mathrm{ff}}\times d}.
+\label{eq:mlp}
+\end{equation}
+Промежуточный размер $d_{\mathrm{ff}}$ в~несколько раз больше $d$: первый слой переводит вектор в~пространство большей размерности, второй возвращает обратно. Внимание отвечает за связи между словами, MLP~--- за преобразование каждого вектора по отдельности.
 
 \textbf{Остаточная связь.}
-Главная для этой работы деталь --- обе части блока не заменяют вектор, а прибавляют к нему изменение. Такую связь впервые сделали основой глубоких сетей в ResNet~\cite{he2016resnet}. В схеме GPT-2 блок устроен так (рис.~\ref{fig:block}):
+Главная для этой работы деталь~--- обе части блока не заменяют вектор, а~прибавляют к~нему изменение. Такую связь (residual connection) впервые сделали основой глубоких сетей в~ResNet~\cite{he2016resnet}. В~схеме GPT-2 блок устроен так (рис.~\ref{fig:block}):
 \[
 \begin{aligned}
 A &= H_{\ell-1} + \mathrm{Attn}\bigl(\mathrm{Norm}(H_{\ell-1})\bigr),\\
@@ -24,19 +98,18 @@ H_\ell &= A + \mathrm{MLP}\bigl(\mathrm{Norm}(A)\bigr).
 \end{aligned}
 \]
 
-\begin{figure}[ht]
+\begin{figure}[htbp]
 \centering
-\begin{tikzpicture}[>=stealth, scale=0.95, every node/.style={transform shape},
-  box/.style={draw, rounded corners, minimum height=7mm, minimum width=13mm, font=\small},
-  sum/.style={draw, circle, inner sep=1pt, font=\small}]
+\begin{tikzpicture}[arch, scale=0.95, every node/.style={transform shape},
+  box/.style={draw=black!75, rounded corners=3pt, minimum height=7mm, minimum width=13mm, font=\small}]
 \node (in) at (0,0) {$H_{\ell-1}$};
-\node[sum] (s1) at (5.2,0) {$+$};
-\node[sum] (s2) at (10.4,0) {$+$};
+\node[add] (s1) at (5.2,0) {};
+\node[add] (s2) at (10.4,0) {};
 \node (out) at (12.2,0) {$H_\ell$};
-\node[box] (n1) at (2.2,1.5) {Norm};
-\node[box] (a) at (4.0,1.5) {Attn};
-\node[box] (n2) at (7.4,1.5) {Norm};
-\node[box] (m) at (9.2,1.5) {MLP};
+\node[box, fill=cnorm] (n1) at (2.2,1.5) {Norm};
+\node[box, fill=cattn] (a) at (4.0,1.5) {Attn};
+\node[box, fill=cnorm] (n2) at (7.4,1.5) {Norm};
+\node[box, fill=cmlp] (m) at (9.2,1.5) {MLP};
 \draw[->] (in) -- (s1);
 \draw[->] (s1) -- node[below, font=\small] {$A$} (s2);
 \draw[->] (s2) -- (out);
@@ -48,157 +121,689 @@ H_\ell &= A + \mathrm{MLP}\bigl(\mathrm{Norm}(A)\bigr).
 \draw[->] (m) -| (s2);
 \node[font=\small, text=gray] at (2.6,-0.45) {остаточный поток};
 \end{tikzpicture}
-\caption{Блок трансформера в схеме GPT-2. Нижняя линия --- остаточный поток, внимание и MLP прибавляют к нему свои поправки}
+\caption{Блок трансформера в~схеме GPT-2. Нижняя линия~--- остаточный поток, внимание и~MLP прибавляют к~нему свои поправки}
 \label{fig:block}
 \end{figure}
 
-Поэтому выход блока можно записать как вход плюс обновление: $H_\ell = H_{\ell-1} + (H_\ell - H_{\ell-1})$. Последовательность $H_0, H_1, \dots, H_L$ называют остаточным потоком: каждый блок дописывает в него свою поправку. Отсюда понятно, почему блок вообще можно убрать. Если обнулить обновление, вход пройдёт дальше без изменений, и размер матрицы останется прежним. Следующий блок получит $H_{\ell-1}$ вместо $H_\ell$ и сможет работать дальше. В сети без остаточных связей так сделать нельзя: каждый слой полностью заменяет представление, и без него следующий слой получит вход совсем другого вида.
+Обозначим через $F_\ell$ поправку, которую блок прибавляет к~своему входу: $F_\ell(H) = B_\ell(H) - H$. Тогда
+\begin{equation}
+H_\ell = H_{\ell-1} + F_\ell(H_{\ell-1}),
+\label{eq:update}
+\end{equation}
+и~для GPT-2 из формул выше $F_\ell(H_{\ell-1}) = \mathrm{Attn}\bigl(\mathrm{Norm}(H_{\ell-1})\bigr) + \mathrm{MLP}\bigl(\mathrm{Norm}(A)\bigr)$. Если применить \eqref{eq:update} ко всем блокам подряд, получится
+\begin{equation}
+H_L = H_0 + F_1(H_0) + F_2(H_1) + \dots + F_L(H_{L-1}) = H_0 + \sum_{\ell=1}^{L} F_\ell(H_{\ell-1}).
+\label{eq:stream}
+\end{equation}
+Выход последнего блока~--- это эмбеддинги плюс сумма поправок всех блоков. Последовательность $H_0, H_1, \dots, H_L$ называют остаточным потоком (residual stream): каждый блок читает поток и~дописывает в~него свою поправку (рис.~\ref{fig:stream}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=stealth, font=\small,
+  box/.style={draw, rounded corners, minimum height=7mm, minimum width=10mm},
+  sum/.style={draw, circle, inner sep=1pt}]
+\node (h0) at (0,0) {$H_0$};
+\node[sum] (s1) at (2.4,0) {$+$};
+\node[sum] (s2) at (4.8,0) {$+$};
+\node[sum, gray] (s3) at (7.2,0) {$+$};
+\node[sum] (s4) at (9.6,0) {$+$};
+\node (out) at (11.4,0) {$H_4$};
+\node[box] (f1) at (1.6,1.3) {$F_1$};
+\node[box] (f2) at (4.0,1.3) {$F_2$};
+\node[box, dashed, gray] (f3) at (6.4,1.3) {$F_3$};
+\node[box] (f4) at (8.8,1.3) {$F_4$};
+\draw[->] (h0) -- (s1);
+\draw[->] (s1) -- (s2);
+\draw[->] (s2) -- (s3);
+\draw[->] (s3) -- (s4);
+\draw[->] (s4) -- (out);
+\draw[->] (0.8,0) |- (f1);
+\draw[->] (f1) -| (s1);
+\draw[->] (3.2,0) |- (f2);
+\draw[->] (f2) -| (s2);
+\draw[->, dashed, gray] (5.6,0) |- (f3);
+\draw[->, dashed, gray] (f3) -| (s3);
+\draw[->] (8.0,0) |- (f4);
+\draw[->] (f4) -| (s4);
+\draw[gray, thick] (6.0,1.0) -- (6.8,1.6);
+\draw[gray, thick] (6.0,1.6) -- (6.8,1.0);
+\node[text=gray] at (6.4,2.0) {отключён};
+\end{tikzpicture}
+\caption{Остаточный поток из четырёх блоков. Каждый блок читает поток и~прибавляет к~нему поправку $F_\ell$. Отключение блока 3 убирает одно слагаемое, и~поток проходит дальше без него}
+\label{fig:stream}
+\end{figure}
+
+Отсюда понятно, почему блок вообще можно убрать. Отключить блок $\ell$~--- значит выбросить из суммы \eqref{eq:stream} одно слагаемое, то есть положить $F_\ell=0$ и~$H_\ell = H_{\ell-1}$. Размер матрицы остаётся прежним, следующий блок получит $H_{\ell-1}$ вместо $H_\ell$ и~сможет работать дальше. Остальные слагаемые при этом тоже изменятся, потому что последующие блоки получат другой вход. В~сети без остаточных связей так сделать нельзя: там $H_\ell = B_\ell(H_{\ell-1})$, каждый слой полностью заменяет представление, и~без него следующий слой получит вход совсем другого вида.
 
 \textbf{Нормализация.}
-Перед вниманием и MLP стоит нормализация (на рис.~\ref{fig:block} --- $\mathrm{Norm}$). LayerNorm~\cite{ba2016layernorm} вычитает из вектора среднее по координатам, делит на стандартное отклонение и умножает на обучаемые веса. RMSNorm~\cite{zhang2019rmsnorm} не вычитает среднее и делит на корень из среднего квадрата координат. В обоих случаях длина входного вектора почти перестаёт влиять на то, что увидит подсеть: вектор $h$ и вектор $2h$ после нормализации дают одно и то же. Такую схему, где нормализация стоит на входе подсети, называют Pre-LN. Она делает обучение глубоких моделей устойчивее~\cite{xiong2020layernorm} и используется во всех трёх моделях этой работы.
+Перед вниманием и~MLP стоит нормализация (на рис.~\ref{fig:block}~--- $\mathrm{Norm}$). LayerNorm~\cite{ba2016layernorm} вычитает из вектора среднее по координатам, делит на стандартное отклонение и~умножает на обучаемые веса:
+\begin{equation}
+\mathrm{LN}(h) = \gamma\odot\frac{h-\mu}{\sqrt{\sigma^2+\epsilon}} + \beta,\qquad
+\mu = \frac1d\sum_{i=1}^d h_i,\qquad \sigma^2 = \frac1d\sum_{i=1}^d (h_i-\mu)^2,
+\label{eq:ln}
+\end{equation}
+где $\gamma,\beta\in\mathbb R^d$~--- обучаемые веса, $\odot$~--- поэлементное умножение, а~маленькое $\epsilon$ защищает от деления на ноль. RMSNorm~\cite{zhang2019rmsnorm} не вычитает среднее и~делит на корень из среднего квадрата координат:
+\begin{equation}
+\mathrm{RMSNorm}(h) = \gamma\odot\frac{h}{\sqrt{\frac1d\sum_{i=1}^d h_i^2+\epsilon}}.
+\label{eq:rms}
+\end{equation}
+В~обоих случаях длина входного вектора почти перестаёт влиять на то, что увидит подсеть. Если умножить вектор на число $c>0$, то среднее, стандартное отклонение и~корень из среднего квадрата тоже умножатся на $c$, и~при малом $\epsilon$
+\[
+\mathrm{LN}(ch) = \mathrm{LN}(h),\qquad \mathrm{RMSNorm}(ch) = \mathrm{RMSNorm}(h).
+\]
+Например, вектор $h$ и~вектор $2h$ после нормализации дают одно и~то же.
 
-Важно, что нормализуется только вход подсети, а не сам остаточный поток. Обновление прибавляется к ненормализованному $H_{\ell-1}$. Поэтому длина векторов в потоке может меняться от блока к блоку, и к этому вопросу мы вернёмся в разделе~\ref{sec:norm}.
+В~исходном трансформере~\cite{vaswani2017attention} нормализация стояла после сложения (Post-LN), а~в~моделях этой работы она стоит на входе подсети (Pre-LN). Если $G$~--- внимание или MLP, то
+\[
+\text{Post-LN:}\quad H' = \mathrm{LN}\bigl(H + G(H)\bigr),\qquad\qquad
+\text{Pre-LN:}\quad H' = H + G\bigl(\mathrm{LN}(H)\bigr).
+\]
+Pre-LN делает обучение глубоких моделей устойчивее~\cite{xiong2020layernorm} и~используется во всех трёх моделях этой работы.
 
-\textbf{Три схемы блока.}
-Модели этой работы отличаются устройством блока.
-\begin{itemize}
-    \item GPT-2~\cite{radford2019gpt2}: внимание и MLP идут друг за другом, как на рис.~\ref{fig:block}. Позиции токенов кодируются обучаемыми векторами, которые прибавляются к эмбеддингам.
-    \item Pythia~\cite{biderman2023pythia}: внимание и MLP применяются параллельно к одному и тому же входу, а их результаты складываются:
-    \[H_\ell = H_{\ell-1} + \mathrm{Attn}\bigl(\mathrm{Norm}_1(H_{\ell-1})\bigr) + \mathrm{MLP}\bigl(\mathrm{Norm}_2(H_{\ell-1})\bigr).\]
-    Позиции задаются поворотными кодировками (rotary) внутри внимания. Для Pythia открыты обучающие данные и промежуточные контрольные точки.
-    \item SmolLM2~\cite{allal2025smollm2}: устроена как Llama --- последовательная схема, RMSNorm, поворотные кодировки, внимание с общими для групп голов ключами и значениями и MLP с активацией SwiGLU.
-\end{itemize}
-Во всех трёх случаях блок в целом --- это преобразование $H_{\ell-1}\mapsto H_\ell$ с остаточной связью, и отключается он одинаково: $H_\ell = H_{\ell-1}$.
+Важно, что при Pre-LN нормализуется только вход подсети, а~не сам остаточный поток. Обновление прибавляется к~ненормализованному $H_{\ell-1}$. Поэтому длина векторов в~потоке может меняться от блока к~блоку, и~к~этому вопросу мы вернёмся в~разделе~\ref{sec:norm}.
 
 \textbf{Как измеряется качество.}
-Модель учат предсказывать следующий токен. Если на позиции $t$ модель дала правильному токену вероятность $p$, штраф равен $-\log p$. Если модель уверенно угадала ($p\approx1$), штраф около нуля, если дала правильному токену 1\,\% --- штраф $-\log 0{,}01\approx4{,}6$. Средний штраф по всем позициям называют отрицательным логарифмическим правдоподобием (NLL) или потерями. Экспонента от него --- перплексия. Её удобно понимать как число вариантов, из которых модель в среднем выбирает: перплексия 4 значит, что модель сомневается так же, как при равновероятном выборе из четырёх токенов. Чем меньше NLL и перплексия, тем лучше модель. Если после отключения блока NLL выросла на $\Delta$, перплексия выросла в $e^{\Delta}$ раз: например, рост NLL на 0,15 означает рост перплексии примерно на 16\,\%.
+Модель учат предсказывать следующий токен. Если на позиции $t$ модель дала правильному токену $x_t$ вероятность $p_t = p(x_t\mid x_1,\dots,x_{t-1})$ из \eqref{eq:softmax}, штраф равен $-\log p_t$ (рис.~\ref{fig:nll}). Если модель уверенно угадала ($p_t\approx1$), штраф около нуля, если дала правильному токену 1\,\%~--- штраф ${-\log 0{,}01\approx4{,}6}$. Средний штраф по всем $N$ предсказанным токенам выборки текстов $\mathcal A$ называют отрицательным логарифмическим правдоподобием (NLL) или потерями:
+\begin{equation}
+\mathcal L_{\mathcal A}(f) = -\frac1N\sum_{x\in\mathcal A}\sum_t \log p_f(x_t\mid x_{<t}),
+\label{eq:nll}
+\end{equation}
+где индекс $f$ показывает, какая модель считает вероятности.
 
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=stealth, xscale=6, yscale=0.75, font=\small]
+\draw[->] (0,0) -- (1.25,0) node[right] {$p_t$};
+\draw[->] (0,0) -- (0,5.3) node[above] {$-\log p_t$};
+\draw[thick, domain=0.01:1, samples=200] plot (\x, {-ln(\x)});
+\foreach \y in {1,2,3,4} \draw (0,\y) -- (-0.015,\y) node[left] {$\y$};
+\foreach \x/\l in {0.5/{$0{,}5$}, 1/{$1$}} \draw (\x,0) -- (\x,-0.12) node[below] {\l};
+\node[circle, fill, inner sep=1.2pt, label=right:{$p_t=0{,}01$: штраф $4{,}6$}] at (0.01,4.605) {};
+\node[circle, fill, inner sep=1.2pt, label=above right:{штраф $0{,}69$}] at (0.5,0.693) {};
+\node[circle, fill, inner sep=1.2pt, label={[yshift=4pt]above:{штраф $0$}}] at (1,0) {};
+\end{tikzpicture}
+\caption{Штраф за предсказание в~зависимости от вероятности, которую модель дала правильному токену}
+\label{fig:nll}
+\end{figure}
+
+Экспонента от NLL~--- перплексия:
+\begin{equation}
+\mathrm{PPL} = e^{\mathcal L_{\mathcal A}(f)}.
+\label{eq:ppl}
+\end{equation}
+Её удобно понимать как число вариантов, из которых модель в~среднем выбирает. Если на каждой позиции модель равновероятно выбирает из $k$ токенов, то $p_t = 1/k$, $\mathcal L = \log k$ и~$\mathrm{PPL}=k$. Например, перплексия 4 значит, что модель сомневается так же, как при равновероятном выборе из четырёх токенов. Чем меньше NLL и~перплексия, тем лучше модель. Если после отключения блока NLL выросла на $\Delta$, то
+\[
+\frac{\mathrm{PPL}_{\text{без блока}}}{\mathrm{PPL}} = \frac{e^{\mathcal L+\Delta}}{e^{\mathcal L}} = e^{\Delta},
+\]
+то есть перплексия выросла в~$e^{\Delta}$ раз. Например, рост NLL на 0,15 означает рост перплексии в~$e^{0{,}15}\approx1{,}16$ раза, то есть примерно на 16\,\%.
+
+\FloatBarrier
+\subsection{Модели этой работы}
+\label{sec:models}
+
+В~работе используются три модели с~разным устройством блока. Ниже каждая разобрана отдельно, а~основные размеры собраны в~табл.~\ref{tab:models}.
+
+\begin{table}[ht]
+\centering
+\small
+\caption{Модели этой работы}
+\label{tab:models}
+\begin{tabular}{@{}lccc@{}}
+\hline
+ & \textbf{GPT-2 Small} & \textbf{Pythia-410M} & \textbf{SmolLM2-360M} \\
+\hline
+Параметров, млн & 124 & 405 & 362 \\
+Блоков $L$ & 12 & 24 & 32 \\
+Размер вектора $d$ & 768 & 1024 & 960 \\
+Головы внимания & 12 & 16 & 15 (5 для $K$ и~$V$) \\
+Размер MLP $d_{\mathrm{ff}}$ & 3072 & 4096 & 2560 \\
+Схема блока & последовательная & параллельная & последовательная \\
+Нормализация & LayerNorm & LayerNorm & RMSNorm \\
+Позиции & обучаемые эмбеддинги & RoPE & RoPE \\
+Нелинейность MLP & GELU & GELU & SwiGLU \\
+$W_U = E^\top$ & да & нет & да \\
+Размер словаря & 50\,257 & 50\,304 & 49\,152 \\
+\hline
+\end{tabular}
+\end{table}
+
+\textbf{GPT-2 Small.}
+GPT-2~\cite{radford2019gpt2}~--- самая простая из трёх моделей (рис.~\ref{fig:gpt2}). В~ней 12 блоков и~$d=768$. Порядок токенов модель узнаёт из обучаемых позиционных эмбеддингов: к~эмбеддингу токена прибавляется эмбеддинг его позиции,
+\[
+h_{0,t} = E[x_t] + P[t],\qquad P\in\mathbb R^{1024\times768},
+\]
+поэтому фрагмент не может быть длиннее 1024 токенов. Дальше информация о~позиции идёт по остаточному потоку вместе со всем остальным. Блок последовательный: MLP получает вход уже после прибавления внимания этого же блока,
+\[
+\begin{aligned}
+A &= H_{\ell-1} + \mathrm{Attn}\bigl(\mathrm{LN}_1(H_{\ell-1})\bigr),\\
+H_\ell &= A + \mathrm{MLP}\bigl(\mathrm{LN}_2(A)\bigr).
+\end{aligned}
+\]
+Внимание~--- 12 голов размера 64 по формуле \eqref{eq:attn}. MLP устроен по формуле \eqref{eq:mlp} с~$d_{\mathrm{ff}}=3072$ и~нелинейностью GELU:
+\[
+\mathrm{GELU}(a) = a\,\Phi(a),
+\]
+где $\Phi$~--- функция распределения стандартного нормального закона. GELU похожа на $\max(0,a)$, но гладкая: большие положительные значения проходят почти без изменений, отрицательные почти обнуляются. В~GPT-2 используется приближённая формула GELU через $\tanh$. После последнего блока стоит ещё один LayerNorm, и~логиты считаются по \eqref{eq:logits} с~$W_U=E^\top$: одна и~та же матрица переводит токены в~векторы на входе и~векторы в~логиты на выходе.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[arch]
+\draw[blk] (-2.9,2.55) rectangle (2.0,9.45);
+\node[font=\large\bfseries] at (-3.5,6.0) {$12\times$};
+\node (tok) at (0,0) {токены $x_1,\dots,x_n$};
+\node[emb] (emb) at (0,1.0) {эмбеддинги токенов};
+\node[emb, minimum width=26mm, minimum height=10mm] (pos) at (-3.7,2.0) {позиционные\\ эмбеддинги};
+\node[add] (a0) at (0,2.0) {};
+\node[nrm] (ln1) at (0,3.45) {LayerNorm};
+\node[attn, minimum height=10mm] (att) at (0,4.65) {каузальное\\ внимание};
+\node[add] (a1) at (0,5.75) {};
+\node[nrm] (ln2) at (0,6.8) {LayerNorm};
+\node[mlpc, minimum height=10mm] (mlp) at (0,8.0) {MLP};
+\node[add] (a2) at (0,9.05) {};
+\node[nrm] (lnf) at (0,10.15) {LayerNorm};
+\node[lin] (lin) at (0,11.15) {линейный слой $E^\top$};
+\node[smx] (sm) at (0,12.15) {softmax};
+\node (out) at (0,13.05) {вероятности следующего токена};
+\draw[->] (tok) -- (emb);
+\draw[->] (emb) -- (a0);
+\draw[->] (pos) -- (a0);
+\draw[->] (a0) -- (ln1);
+\draw[->] (ln1) -- (att);
+\draw[->] (att) -- (a1);
+\draw[->] (a1) -- (ln2);
+\draw[->] (ln2) -- (mlp);
+\draw[->] (mlp) -- (a2);
+\draw[->] (a2) -- (lnf);
+\draw[->] (lnf) -- (lin);
+\draw[->] (lin) -- (sm);
+\draw[->] (sm) -- (out);
+\draw[->, rounded corners=4pt] (0,2.85) -- (-2.3,2.85) |- (a1);
+\draw[->, rounded corners=4pt] (0,6.25) -- (-2.3,6.25) |- (a2);
+% внимание изнутри
+\draw[det] (3.3,2.55) rectangle (8.0,6.95);
+\node[anchor=west, font=\small\bfseries] at (3.4,6.7) {внимание, 12 голов};
+\node[lin, minimum width=10mm] (wq) at (4.45,3.5) {$W_Q$};
+\node[lin, minimum width=10mm] (wk) at (5.65,3.5) {$W_K$};
+\node[lin, minimum width=10mm] (wv) at (6.85,3.5) {$W_V$};
+\node[attn, minimum width=42mm, minimum height=11mm] (sd) at (5.65,4.75) {$\mathrm{softmax}\Bigl(\dfrac{QK^\top}{\sqrt{64}}+M\Bigr)V$};
+\node[lin, minimum width=42mm] (wo) at (5.65,5.95) {конкатенация голов, $W_O$};
+\draw (5.65,2.6) -- (5.65,2.9);
+\draw[->] (5.65,2.9) -- (wk);
+\draw[->, rounded corners=3pt] (5.65,2.9) -| (wq);
+\draw[->, rounded corners=3pt] (5.65,2.9) -| (wv);
+\draw[->] (wq) -- (wq |- sd.south);
+\draw[->] (wk) -- (wk |- sd.south);
+\draw[->] (wv) -- (wv |- sd.south);
+\draw[->] (sd) -- (wo);
+\draw[->] (wo) -- (5.65,6.45);
+% MLP изнутри
+\draw[det] (3.3,7.2) rectangle (8.0,11.15);
+\node[anchor=west, font=\small\bfseries] at (3.4,10.9) {MLP};
+\node[lin, minimum height=10mm] (w1) at (5.65,7.95) {линейный слой\\ $768\to3072$};
+\node[mlpc] (act) at (5.65,9.0) {GELU};
+\node[lin, minimum height=10mm] (w2) at (5.65,10.05) {линейный слой\\ $3072\to768$};
+\draw[->] (5.65,7.25) -- (w1);
+\draw[->] (w1) -- (act);
+\draw[->] (act) -- (w2);
+\draw[->] (w2) -- (5.65,10.95);
+\end{tikzpicture}
+\caption{Архитектура GPT-2 Small. Слева вся модель: блок на сером фоне повторяется 12 раз, линии слева от него~--- остаточные связи. Справа внимание и MLP изнутри}
+\label{fig:gpt2}
+\end{figure}
+
+\textbf{Pythia-410M.}
+Pythia~\cite{biderman2023pythia} построена на архитектуре GPT-NeoX (рис.~\ref{fig:pythia}). В~ней 24 блока и~$d=1024$. Векторов позиций на входе нет, $H_0$ состоит из одних эмбеддингов \eqref{eq:emb}. Главное отличие от GPT-2~--- внимание и~MLP применяются параллельно к~одному и~тому же входу, а~их результаты складываются:
+\[
+H_\ell = H_{\ell-1} + \mathrm{Attn}\bigl(\mathrm{LN}_1(H_{\ell-1})\bigr) + \mathrm{MLP}\bigl(\mathrm{LN}_2(H_{\ell-1})\bigr).
+\]
+Здесь MLP не видит, что прибавило внимание этого же блока: обе подсети читают один и~тот же $H_{\ell-1}$. Зато их можно считать одновременно. MLP устроен как в~GPT-2: \eqref{eq:mlp} с~GELU и~$d_{\mathrm{ff}}=4096$. Внимание~--- 16 голов размера 64.
+
+Позиции в~Pythia задаются через RoPE (rotary positional embeddings) внутри внимания. Координаты запроса и~ключа разбиваются на пары, и~пара с~номером $i$ на позиции $t$ поворачивается на угол $t\theta_i$:
+\[
+\begin{pmatrix} q'_{a}\\ q'_{b}\end{pmatrix} =
+\begin{pmatrix} \cos t\theta_i & -\sin t\theta_i\\ \sin t\theta_i & \cos t\theta_i\end{pmatrix}
+\begin{pmatrix} q_{a}\\ q_{b}\end{pmatrix},\qquad
+\theta_i = 10000^{-2(i-1)/r},\quad i = 1,\dots,r/2,
+\]
+где $(q_a, q_b)$~--- координаты пары, а~$r$~--- число поворачиваемых координат. Ключи поворачиваются так же. Если $R_t$~--- поворот на позиции $t$, то $\langle R_t q, R_s k\rangle = \langle q, R_{s-t}k\rangle$: скалярное произведение в~\eqref{eq:attn-weights} зависит только от расстояния $s-t$ между токенами, а~не от их абсолютных номеров. В~Pythia поворачивается только четверть координат каждой головы ($r=16$ из 64), остальные не меняются. После последнего блока стоит LayerNorm, а~выходная матрица $W_U$ своя, не связанная с~$E$.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[arch]
+\draw[blk] (-3.9,2.2) rectangle (3.9,6.65);
+\node[font=\large\bfseries] at (-4.55,4.4) {$24\times$};
+\node (tok) at (0,0) {токены $x_1,\dots,x_n$};
+\node[emb] (emb) at (0,1.0) {эмбеддинги токенов};
+\node[nrm] (ln1) at (-2.0,3.3) {LayerNorm$_1$};
+\node[attn, minimum height=10mm] (att) at (-2.0,4.55) {каузальное\\ внимание};
+\node[nrm] (ln2) at (2.0,3.3) {LayerNorm$_2$};
+\node[mlpc, minimum height=10mm] (mlp) at (2.0,4.55) {MLP};
+\node[add] (a) at (0,5.95) {};
+\node[nrm] (lnf) at (0,7.4) {LayerNorm};
+\node[lin] (lin) at (0,8.4) {линейный слой $W_U$};
+\node[smx] (sm) at (0,9.4) {softmax};
+\node (out) at (0,10.3) {вероятности следующего токена};
+\draw[->] (tok) -- (emb);
+\draw[->] (emb) -- (a);
+\draw[->, rounded corners=4pt] (0,2.6) -| (ln1);
+\draw[->, rounded corners=4pt] (0,2.6) -| (ln2);
+\draw[->] (ln1) -- (att);
+\draw[->] (ln2) -- (mlp);
+\draw[->, rounded corners=4pt] (att) |- (a);
+\draw[->, rounded corners=4pt] (mlp) |- (a);
+% внимание изнутри
+\draw[det] (5.2,0.25) rectangle (10.0,5.75);
+\node[anchor=west, font=\small\bfseries] at (5.3,5.5) {внимание, 16 голов};
+\node[lin, minimum width=10mm] (wq) at (6.4,1.2) {$W_Q$};
+\node[lin, minimum width=10mm] (wk) at (7.6,1.2) {$W_K$};
+\node[lin, minimum width=10mm] (wv) at (8.8,1.2) {$W_V$};
+\node[emb, minimum width=22mm] (rope) at (7.0,2.3) {RoPE};
+\node[attn, minimum width=42mm, minimum height=11mm] (sd) at (7.6,3.55) {$\mathrm{softmax}\Bigl(\dfrac{QK^\top}{\sqrt{64}}+M\Bigr)V$};
+\node[lin, minimum width=42mm] (wo) at (7.6,4.75) {конкатенация голов, $W_O$};
+\draw (7.6,0.3) -- (7.6,0.6);
+\draw[->] (7.6,0.6) -- (wk);
+\draw[->, rounded corners=3pt] (7.6,0.6) -| (wq);
+\draw[->, rounded corners=3pt] (7.6,0.6) -| (wv);
+\draw[->] (wq) -- (wq |- rope.south);
+\draw[->] (wk) -- (wk |- rope.south);
+\draw[->] (wq |- rope.north) -- (wq |- sd.south);
+\draw[->] (wk |- rope.north) -- (wk |- sd.south);
+\draw[->] (wv) -- (wv |- sd.south);
+\draw[->] (sd) -- (wo);
+\draw[->] (wo) -- (7.6,5.25);
+% MLP изнутри
+\draw[det] (5.2,6.0) rectangle (10.0,10.0);
+\node[anchor=west, font=\small\bfseries] at (5.3,9.75) {MLP};
+\node[lin, minimum height=10mm] (w1) at (7.6,6.8) {линейный слой\\ $1024\to4096$};
+\node[mlpc] (act) at (7.6,7.85) {GELU};
+\node[lin, minimum height=10mm] (w2) at (7.6,8.9) {линейный слой\\ $4096\to1024$};
+\draw[->] (7.6,6.05) -- (w1);
+\draw[->] (w1) -- (act);
+\draw[->] (act) -- (w2);
+\draw[->] (w2) -- (7.6,9.8);
+\end{tikzpicture}
+\caption{Архитектура Pythia-410M. Слева вся модель: блок повторяется 24 раза, внимание и MLP получают один и тот же вход, и их поправки прибавляются к потоку одновременно. Справа внимание и MLP изнутри, RoPE поворачивает запросы и ключи}
+\label{fig:pythia}
+\end{figure}
+
+\textbf{SmolLM2-360M.}
+SmolLM2~\cite{allal2025smollm2} устроена как Llama (рис.~\ref{fig:smollm}). В~ней 32 блока и~$d=960$. Блок последовательный, как в~GPT-2, но вместо LayerNorm стоит RMSNorm~\eqref{eq:rms}:
+\[
+\begin{aligned}
+A &= H_{\ell-1} + \mathrm{Attn}\bigl(\mathrm{RMSNorm}_1(H_{\ell-1})\bigr),\\
+H_\ell &= A + \mathrm{MLP}\bigl(\mathrm{RMSNorm}_2(A)\bigr).
+\end{aligned}
+\]
+Позиции задаются через RoPE, как в~Pythia, но поворачиваются все координаты головы, а~в~формуле для $\theta_i$ вместо 10000 стоит 100000.
+
+MLP здесь устроен иначе, чем в~\eqref{eq:mlp}. Он называется SwiGLU и~состоит из двух параллельных ветвей, одна из которых управляет другой (рис.~\ref{fig:smollm}, справа):
+\[
+\mathrm{MLP}(h) = \bigl(\mathrm{SiLU}(hW_g)\odot hW_u\bigr)\,W_d,\qquad
+\mathrm{SiLU}(a) = \frac{a}{1+e^{-a}},
+\]
+где $W_g, W_u\in\mathbb R^{960\times2560}$, $W_d\in\mathbb R^{2560\times960}$. Ветвь $hW_u$ несёт значения, а~ветвь $\mathrm{SiLU}(hW_g)$ решает, какие из них пропустить: там, где она близка к~нулю, координата гасится. Смещений $b$ в~линейных слоях нет.
+
+Внимание тоже отличается. Query-голов 15, а~KV-голов, то есть голов ключей и~значений, только 5: каждые три query-головы используют одни и~те же $K$ и~$V$ (рис.~\ref{fig:smollm-parts}). Голова $i$ берёт ключи и~значения группы $\lceil i/3\rceil$, а~формула \eqref{eq:attn-weights} остаётся прежней. Такую схему называют grouped-query attention. Она в~три раза уменьшает объём ключей и~значений, которые хранятся при генерации. После последнего блока стоит RMSNorm, и, как в~GPT-2, $W_U=E^\top$.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[arch]
+\draw[blk] (-2.9,1.6) rectangle (2.0,8.5);
+\node[font=\large\bfseries] at (-3.5,5.05) {$32\times$};
+\node (tok) at (0,0) {токены $x_1,\dots,x_n$};
+\node[emb] (emb) at (0,1.0) {эмбеддинги токенов};
+\node[nrm] (ln1) at (0,2.5) {RMSNorm};
+\node[attn, minimum height=10mm] (att) at (0,3.7) {каузальное\\ внимание};
+\node[add] (a1) at (0,4.8) {};
+\node[nrm] (ln2) at (0,5.85) {RMSNorm};
+\node[mlpc, minimum height=10mm] (mlp) at (0,7.05) {MLP SwiGLU};
+\node[add] (a2) at (0,8.1) {};
+\node[nrm] (lnf) at (0,9.2) {RMSNorm};
+\node[lin] (lin) at (0,10.2) {линейный слой $E^\top$};
+\node[smx] (sm) at (0,11.2) {softmax};
+\node (out) at (0,12.1) {вероятности следующего токена};
+\draw[->] (tok) -- (emb);
+\draw[->] (emb) -- (ln1);
+\draw[->] (ln1) -- (att);
+\draw[->] (att) -- (a1);
+\draw[->] (a1) -- (ln2);
+\draw[->] (ln2) -- (mlp);
+\draw[->] (mlp) -- (a2);
+\draw[->] (a2) -- (lnf);
+\draw[->] (lnf) -- (lin);
+\draw[->] (lin) -- (sm);
+\draw[->] (sm) -- (out);
+\draw[->, rounded corners=4pt] (0,1.9) -- (-2.3,1.9) |- (a1);
+\draw[->, rounded corners=4pt] (0,5.3) -- (-2.3,5.3) |- (a2);
+% внимание изнутри
+\draw[det] (3.3,0.25) rectangle (8.1,6.1);
+\node[anchor=west, font=\small\bfseries] at (3.4,5.85) {внимание (GQA)};
+\node[lin, minimum width=11mm, minimum height=10mm] (wq) at (4.5,1.3) {$W_Q$\\ {\scriptsize 15}};
+\node[lin, minimum width=11mm, minimum height=10mm] (wk) at (5.7,1.3) {$W_K$\\ {\scriptsize 5}};
+\node[lin, minimum width=11mm, minimum height=10mm] (wv) at (6.9,1.3) {$W_V$\\ {\scriptsize 5}};
+\node[emb, minimum width=23mm] (rope) at (5.1,2.6) {RoPE};
+\node[attn, minimum width=42mm, minimum height=11mm] (sd) at (5.7,3.85) {$\mathrm{softmax}\Bigl(\dfrac{QK^\top}{\sqrt{64}}+M\Bigr)V$};
+\node[lin, minimum width=42mm] (wo) at (5.7,5.05) {конкатенация голов, $W_O$};
+\draw (5.7,0.3) -- (5.7,0.55);
+\draw[->] (5.7,0.55) -- (wk);
+\draw[->, rounded corners=3pt] (5.7,0.55) -| (wq);
+\draw[->, rounded corners=3pt] (5.7,0.55) -| (wv);
+\draw[->] (wq) -- (wq |- rope.south);
+\draw[->] (wk) -- (wk |- rope.south);
+\draw[->] (wq |- rope.north) -- (wq |- sd.south);
+\draw[->] (wk |- rope.north) -- (wk |- sd.south);
+\draw[->] (wv) -- (wv |- sd.south);
+\draw[->] (sd) -- (wo);
+\draw[->] (wo) -- (5.7,5.55);
+% MLP изнутри
+\draw[det] (3.3,6.35) rectangle (8.1,12.0);
+\node[anchor=west, font=\small\bfseries] at (3.4,11.75) {MLP SwiGLU};
+\node[lin, minimum width=17mm, minimum height=10mm] (wg) at (4.65,7.35) {$W_g$\\ {\scriptsize $960\to2560$}};
+\node[lin, minimum width=17mm, minimum height=10mm] (wu) at (6.75,7.35) {$W_u$\\ {\scriptsize $960\to2560$}};
+\node[mlpc, minimum width=17mm] (silu) at (4.65,8.55) {SiLU};
+\node[draw=black!75, circle, fill=white, inner sep=0.5pt] (mul) at (5.7,9.5) {$\odot$};
+\node[lin, minimum width=30mm, minimum height=10mm] (wd) at (5.7,10.55) {$W_d$: $2560\to960$};
+\draw (5.7,6.4) -- (5.7,6.6);
+\draw[->, rounded corners=3pt] (5.7,6.6) -| (wg);
+\draw[->, rounded corners=3pt] (5.7,6.6) -| (wu);
+\draw[->] (wg) -- (silu);
+\draw[->, rounded corners=3pt] (silu) |- (mul);
+\draw[->, rounded corners=3pt] (wu) |- (mul);
+\draw[->] (mul) -- (wd);
+\draw[->] (wd) -- (5.7,11.5);
+\end{tikzpicture}
+\caption{Архитектура SmolLM2-360M. Слева вся модель: блок повторяется 32 раза, схема та же, что у GPT-2, но с RMSNorm и без позиционных эмбеддингов на входе. Справа внимание и MLP изнутри: одна KV-голова на каждые три query-головы, MLP состоит из двух ветвей, перемножаемых поэлементно ($\odot$)}
+\label{fig:smollm}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[arch]
+\foreach \i in {1,...,15} \node[draw=black!75, fill=cattn, rounded corners=1pt, minimum size=4.5mm, inner sep=0pt] (q\i) at (\i*0.6,1.7) {};
+\foreach \j in {1,...,5} \node[draw=black!75, fill=clin, rounded corners=1pt, minimum size=4.5mm, inner sep=0pt] (k\j) at ({(3*\j-1)*0.6},0) {};
+\foreach \i in {1,...,15} {
+  \pgfmathtruncatemacro\g{ceil(\i/3)}
+  \draw[black!60] (q\i.south) -- (k\g.north);
+}
+\node at (4.8,2.35) {15 query-голов};
+\node at (4.8,-0.65) {5 KV-голов};
+\end{tikzpicture}
+\caption{Grouped-query attention в SmolLM2: каждые три query-головы делят одну KV-голову}
+\label{fig:smollm-parts}
+\end{figure}
+
+\textbf{Что общего.}
+Во всех трёх моделях блок в~целом~--- это преобразование $H_{\ell-1}\mapsto H_\ell$ с~остаточной связью \eqref{eq:update}. Отличается только поправка $F_\ell$:
+\[
+\begin{aligned}
+\text{GPT-2, SmolLM2:}&\quad F_\ell(H) = \mathrm{Attn}\bigl(\mathrm{N}_1(H)\bigr) + \mathrm{MLP}\Bigl(\mathrm{N}_2\bigl(H + \mathrm{Attn}(\mathrm{N}_1(H))\bigr)\Bigr),\\
+\text{Pythia:}&\quad F_\ell(H) = \mathrm{Attn}\bigl(\mathrm{N}_1(H)\bigr) + \mathrm{MLP}\bigl(\mathrm{N}_2(H)\bigr),
+\end{aligned}
+\]
+где $\mathrm N$~--- LayerNorm или RMSNorm. Поэтому отключается блок во всех моделях одинаково: $H_\ell = H_{\ell-1}$.
+
+\FloatBarrier
 \subsection{Как сжимают языковые модели}
 
-Большие языковые модели дорого запускать: нужно много памяти под веса и много вычислений на каждый токен. Поэтому есть несколько семейств методов сжатия. Удаление блоков --- одно из них, и полезно понимать, чем оно отличается от остальных.
+Большие языковые модели дорого запускать: нужно много памяти под веса и~много вычислений на каждый токен. Поэтому есть несколько семейств методов сжатия. Удаление блоков~--- одно из них, и~полезно понимать, чем оно отличается от остальных.
 
 \textbf{Квантизация.}
-Веса хранятся не в 16 или 32 битах, а в 8 или 4. Модель занимает в несколько раз меньше памяти. LLM.int8()~\cite{dettmers2022llmint8} переводит веса в 8 бит и отдельно обрабатывает редкие большие значения активаций, которые иначе портят точность. GPTQ~\cite{frantar2023gptq} квантует веса до 3--4 бит после обучения, используя информацию о вторых производных, чтобы компенсировать ошибку округления. Квантизация не меняет архитектуру: число блоков и порядок вычислений остаются прежними.
+Веса хранятся не в~16 или 32 битах, а~в~8 или 4. Простейший вариант~--- округление на равномерную сетку. Для группы весов выбирается шаг $s$, и~каждый вес $w$ заменяется ближайшим целым числом шагов:
+\[
+q = \mathrm{round}\Bigl(\frac{w}{s}\Bigr),\qquad \hat w = s\,q,\qquad s = \frac{\max|w|}{2^{b-1}-1},
+\]
+где $b$~--- число бит, а~максимум берётся по группе. При $b=4$ целое $q$ лежит от $-7$ до $7$, и~на вес нужно 4 бита вместо 16. Модель из 7~млрд параметров в~16 битах занимает $7\cdot10^9\cdot2$~байта, то есть около 14~ГБ, а~в~4 битах~--- около 3,5~ГБ. LLM.int8()~\cite{dettmers2022llmint8} переводит веса в~8 бит и~отдельно обрабатывает редкие большие значения активаций, которые иначе портят точность. GPTQ~\cite{frantar2023gptq} квантует веса до 3--4 бит после обучения, используя информацию о~вторых производных, чтобы компенсировать ошибку округления. Квантизация не меняет архитектуру: число блоков и~порядок вычислений остаются прежними.
 
-\textbf{Прореживание весов.}
-Часть отдельных весов обнуляется. Классический подход --- удалять веса с наименьшим модулем и дообучать сеть~\cite{han2015learning}. Для больших языковых моделей дообучение дорого, поэтому появились методы без него. SparseGPT~\cite{frantar2023sparsegpt} обнуляет половину весов за один проход, пересчитывая оставшиеся. Wanda~\cite{sun2024wanda} выбирает веса для удаления по произведению модуля веса на норму соответствующей активации и обходится вообще без пересчёта. Проблема прореживания весов в том, что разреженную матрицу не умножить быстрее обычной без специальных библиотек и оборудования. Видеокарты NVIDIA ускоряют только частный случай, когда в каждой четвёрке весов ровно два нулевых. Поэтому экономия памяти не всегда превращается в ускорение.
+\textbf{Прунинг весов.}
+Часть отдельных весов обнуляется. Классический подход~--- удалять веса с~наименьшим модулем и~дообучать сеть~\cite{han2015learning}: $w_{ij}\gets0$, если $|w_{ij}|<\tau$, где порог $\tau$ подбирается под нужную долю нулей. Для больших языковых моделей дообучение дорого, поэтому появились методы без него. SparseGPT~\cite{frantar2023sparsegpt} обнуляет половину весов за один проход, пересчитывая оставшиеся. Wanda~\cite{sun2024wanda} выбирает веса для удаления по произведению модуля веса на норму соответствующей активации:
+\[
+S_{ij} = |W_{ij}|\cdot\lVert X_j\rVert_2,
+\]
+где $X_j$~--- значения $j$-го входа слоя на всех токенах калибровочной выборки. Вес с~большим модулем может быть неважен, если его вход почти всегда близок к~нулю, и~наоборот. Wanda обходится вообще без пересчёта весов. Проблема прунинга весов в~том, что разреженную матрицу не умножить быстрее обычной без специальных библиотек и~оборудования. Видеокарты NVIDIA ускоряют только частный случай, когда в~каждой четвёрке подряд идущих весов ровно два нулевых (схема 2:4). Поэтому экономия памяти не всегда превращается в~ускорение.
 
-\textbf{Структурное прореживание.}
-Удаляются не отдельные веса, а целые части: головы внимания, нейроны MLP, каналы. Матрицы просто становятся меньше, и ускорение получается на любом оборудовании. Michel и соавторы~\cite{michel2019sixteen} показали, что во многих слоях трансформера можно оставить одну голову внимания из нескольких почти без потерь. Voita и соавторы~\cite{voita2019analyzing} нашли, что основную работу делают несколько специализированных голов, а остальные можно удалить. LLM-Pruner~\cite{ma2023llmpruner} удаляет связанные группы весов в больших языковых моделях по градиентной оценке важности и потом восстанавливает качество коротким дообучением.
+\textbf{Структурный прунинг.}
+Удаляются не отдельные веса, а~целые части: головы внимания, нейроны MLP, каналы. Матрицы просто становятся меньше, и~ускорение получается на любом оборудовании. Michel и~соавторы~\cite{michel2019sixteen} показали, что во многих слоях трансформера можно оставить одну голову внимания из нескольких почти без потерь. Для оценки голов они ставили перед каждой головой множитель $\xi_h=1$,
+\[
+\mathrm{Attn}(X) = \sum_{h=1}^{m} \xi_h\,\mathrm{head}_h(X)\,W_O^{(h)},
+\]
+где $W_O^{(h)}$~--- часть строк $W_O$, относящаяся к~голове $h$, и~считали важность головы как $\bigl|\partial\mathcal L/\partial\xi_h\bigr|$ в~среднем по данным. Это та же идея, что в~оценке Тейлора (раздел~\ref{sec:measures}). Voita и~соавторы~\cite{voita2019analyzing} нашли, что основную работу делают несколько специализированных голов, а~остальные можно удалить. LLM-Pruner~\cite{ma2023llmpruner} удаляет связанные группы весов в~больших языковых моделях по градиентной оценке важности и~потом восстанавливает качество коротким дообучением.
 
 \textbf{Дистилляция.}
-Обучается новая маленькая модель, которая повторяет выходы большой~\cite{hinton2015distilling}. Например, DistilBERT~\cite{sanh2019distilbert} в 6 слоях вместо 12 у BERT сохраняет около 97\,\% качества на задачах понимания текста и работает на 60\,\% быстрее. Минус дистилляции --- нужно полноценное обучение новой модели.
+Обучается новая маленькая модель, которая повторяет выходы большой~\cite{hinton2015distilling}. Ученик учится повторять распределение учителя, сглаженное температурой $\tau$:
+\[
+q_k^{(\tau)} = \frac{e^{z_k/\tau}}{\sum_j e^{z_j/\tau}},\qquad
+\mathcal L_{\text{дист}} = -\sum_{k} q_k^{(\tau)}\log p_k^{(\tau)},
+\]
+где $z$~--- логиты учителя, $q^{(\tau)}$~--- его распределение, а~$p^{(\tau)}$~--- распределение ученика, посчитанное так же по его логитам. При $\tau>1$ распределение становится ровнее, и~ученик видит, какие неправильные ответы учитель считает близкими к~правильному. Например, DistilBERT~\cite{sanh2019distilbert} в~6 слоях вместо 12 у~BERT сохраняет около 97\,\% качества на задачах понимания текста и~работает на 60\,\% быстрее. Минус дистилляции~--- нужно полноценное обучение новой модели.
 
 \textbf{Удаление блоков.}
-Удаляются целые блоки трансформера. Модель становится мельче, а не уже. У этого способа два плюса. Во-первых, блоки выполняются строго по очереди, и при генерации каждого токена модель проходит все блоки. Удаление блока убирает целый шаг, поэтому время ответа сокращается почти пропорционально, даже при генерации по одному запросу. Авторы SLEB~\cite{song2024sleb} подчёркивают, что многие методы прореживания на практике почти не ускоряют вывод, а удаление блоков ускоряет его напрямую. Во-вторых, удаление блоков не требует специального оборудования и сочетается с квантизацией: можно сначала убрать блоки, а потом квантовать оставшиеся. Минус --- блок крупная единица, и ошибка в выборе стоит дорого.
+Удаляются целые блоки трансформера, в~англоязычных работах это называют depth pruning. Модель становится мельче, а~не уже (рис.~\ref{fig:width-depth}). У~этого способа два плюса. Во-первых, блоки выполняются строго по очереди, и~при генерации каждого токена модель проходит все блоки. Если один блок занимает время $t_{\text{б}}$, а~всё остальное (эмбеддинги и~выходной слой)~--- $t_0$, то на токен уходит примерно
+\[
+T(L) \approx t_0 + L\,t_{\text{б}},\qquad \frac{T(L-k)}{T(L)}\approx\frac{L-k}{L}\quad\text{при } t_0\ll L\,t_{\text{б}}.
+\]
+Удаление $k$ блоков убирает $k$ шагов, поэтому время ответа сокращается почти пропорционально, даже при генерации по одному запросу. Авторы SLEB~\cite{song2024sleb} подчёркивают, что многие методы прунинга на практике почти не ускоряют вывод, а~удаление блоков ускоряет его напрямую. Во-вторых, удаление блоков не требует специального оборудования и~сочетается с~квантизацией: можно сначала убрать блоки, а~потом квантовать оставшиеся. Минус~--- блок крупная единица, и~ошибка в~выборе стоит дорого.
 
-Вопрос о том, какие блоки удалять, и есть предмет этой работы.
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small]
+\foreach \i in {0,...,5} \draw[fill=gray!25] (0,\i*0.55) rectangle (2.4,\i*0.55+0.4);
+\node at (1.2,-0.5) {исходная модель};
+\foreach \i in {0,...,5} \draw[fill=gray!25] (4.6,\i*0.55) rectangle (6.2,\i*0.55+0.4);
+\node at (5.4,-0.5) {меньше ширина};
+\foreach \i in {0,1,3,4} \draw[fill=gray!25] (8.4,\i*0.55) rectangle (10.8,\i*0.55+0.4);
+\foreach \i in {2,5} \draw[dashed, gray] (8.4,\i*0.55) rectangle (10.8,\i*0.55+0.4);
+\node at (9.6,-0.5) {меньше глубина};
+\end{tikzpicture}
+\caption{Структурный прунинг и~удаление блоков. Прямоугольник~--- блок. При прунинге каждый блок становится уже, при удалении блоков их становится меньше}
+\label{fig:width-depth}
+\end{figure}
 
+Вопрос о~том, какие блоки удалять, и~есть предмет этой работы.
+
+\FloatBarrier
 \subsection{Почему блоки можно удалять}
 
-То, что отдельные блоки сети с остаточными связями можно убрать без катастрофы, известно давно. Veit и соавторы~\cite{veit2016residual} показали на ResNet, что удаление одного блока во время тестирования почти не портит качество, тогда как в сети без остаточных связей (VGG) удаление любого слоя её ломает. Они объясняют это тем, что сеть с остаточными связями ведёт себя как ансамбль многих неглубоких путей, и выпадение одного блока выключает лишь часть путей. В трансформерах похожее свойство используют напрямую. LayerDrop~\cite{fan2020layerdrop} при обучении случайно пропускает слои, и после такого обучения из модели можно выбрасывать слои без дообучения.
+То, что отдельные блоки сети с~остаточными связями можно убрать без катастрофы, известно давно. Veit и~соавторы~\cite{veit2016residual} показали на ResNet, что удаление одного блока во время тестирования почти не портит качество, тогда как в~сети без остаточных связей (VGG) удаление любого слоя её ломает. Они объясняют это тем, что сеть с~остаточными связями ведёт себя как ансамбль многих неглубоких путей. Это видно уже для двух блоков: из \eqref{eq:update}
+\[
+H_2 = H_0 + F_1(H_0) + F_2\bigl(H_0 + F_1(H_0)\bigr),
+\]
+и~сигнал доходит до выхода четырьмя путями:
+\begin{alignat*}{2}
+&H_0 \to H_2 &\qquad& \text{напрямую},\\
+&H_0 \to F_1 \to H_2 &\qquad& \text{только через первый блок},\\
+&H_0 \to F_2 \to H_2 &\qquad& \text{только через второй блок},\\
+&H_0 \to F_1 \to F_2 \to H_2 &\qquad& \text{через оба блока}.
+\end{alignat*}
+В~сети из $L$ блоков каждый блок на пути либо участвует, либо пропускается, поэтому путей $2^L$. Удаление одного блока оставляет $2^{L-1}$ путей, которые его обходят, и~выпадение блока выключает лишь часть путей.
 
-Для больших предобученных языковых моделей, которых специально так не учили, избыточность блоков тоже наблюдается. Lad и соавторы~\cite{lad2024robustness} удаляли и переставляли соседние слои и обнаружили, что модели к этому довольно устойчивы. Сильно портит модель вмешательство в первые и последние слои, а изменения в середине переносятся гораздо легче. Ниже разобраны работы, которые используют эту избыточность для сжатия.
+В~трансформерах похожее свойство используют напрямую. LayerDrop~\cite{fan2020layerdrop} при обучении случайно пропускает слои:
+\[
+H_\ell = H_{\ell-1} + m_\ell\,F_\ell(H_{\ell-1}),\qquad m_\ell\in\{0,1\},\quad P(m_\ell=0)=p.
+\]
+После такого обучения из модели можно выбрасывать слои без дообучения: модель уже привыкла работать без любого из них.
 
+Для больших предобученных языковых моделей, которых специально так не учили, избыточность блоков тоже наблюдается. Lad и~соавторы~\cite{lad2024robustness} удаляли и~переставляли соседние слои и~обнаружили, что модели к~этому довольно устойчивы. Сильно портит модель вмешательство в~первые и~последние слои, а~изменения в~середине переносятся гораздо легче. Ниже разобраны работы, которые используют эту избыточность для сжатия.
+
+\FloatBarrier
 \subsection{Работы по удалению блоков}
 
 \textbf{ShortGPT.}
-Men и соавторы~\cite{men2025shortgpt} заметили, что во многих слоях больших моделей вход и выход очень похожи: косинус между ними близок к единице. Для оценки они ввели меру Block Influence (BI) --- единица минус средний косинус между входом и выходом слоя. Слои с наименьшим BI удаляются за один шаг, без дообучения. Метод проверялся на моделях LLaMA-2 и Baichuan2 по стандартным тестам вроде MMLU. После удаления примерно четверти слоёв модели сохраняли большую часть качества, и метод оказался сильнее ряда методов структурного прореживания. Авторы приводят и другую меру, Relative Magnitude, но сравнивают меры с перплексией после отключения каждого слоя только на графиках. Похожесть входа и выхода авторы объясняют нормализацией перед подсетями: из-за неё длина векторов растёт с глубиной, а поправка каждого слоя остаётся примерно того же размера, поэтому в глубоких слоях она почти не меняет вектор.
+Men и~соавторы~\cite{men2025shortgpt} заметили, что во многих слоях больших моделей вход и~выход очень похожи: косинус между ними близок к~единице. Для оценки они ввели меру Block Influence (BI)~--- единица минус средний косинус между входом и~выходом слоя (формула \eqref{eq:bi-def} в~разделе~\ref{sec:measures}). Слои с~наименьшим BI удаляются за один шаг, без дообучения: чтобы удалить $k$ слоёв, берутся $k$ слоёв с~наименьшими значениями. Метод проверялся на моделях LLaMA-2 и~Baichuan2 по стандартным тестам вроде MMLU. После удаления примерно четверти слоёв модели сохраняли большую часть качества, и~метод оказался сильнее ряда методов структурного прунинга. Авторы приводят и~другую меру, Relative Magnitude, но сравнивают меры с~перплексией после отключения каждого слоя только на графиках.
+
+Похожесть входа и~выхода авторы объясняют нормализацией перед подсетями. Если поправка $F$ перпендикулярна вектору $h$, то сумма $h+F$ повёрнута относительно $h$ на угол
+\[
+\varphi = \arctan\frac{\lVert F\rVert}{\lVert h\rVert}.
+\]
+При Pre-LN длина $\lVert h_\ell\rVert$ растёт с~глубиной примерно как $\sqrt\ell$, а~поправка каждого слоя остаётся примерно того же размера. Поэтому в~глубоких слоях угол мал, косинус близок к~единице, и~поправка почти не меняет вектор.
 
 \textbf{SLEB.}
-Song и соавторы~\cite{song2024sleb} тоже отмечают, что выходы соседних блоков очень похожи, и удаляют блоки целиком. Но выбирают их не по мере, а прямой проверкой: на калибровочном корпусе пробуют удалить каждый оставшийся блок, оставляют вариант с наименьшими потерями и повторяют. Повторный выбор нужен, потому что после удаления одного блока важность остальных меняется. Метод проверялся на OPT и LLaMA-2 и сравнивался с прореживанием весов. По их измерениям удаление блоков ускоряло генерацию заметно сильнее, чем прореживание весов с той же долей удалённых параметров. Авторы также объясняют, почему косинусная мера ошибается: маленькое изменение в раннем блоке может усилиться последующими блоками, и по одному косинусу этого не видно.
+Song и~соавторы~\cite{song2024sleb} тоже отмечают, что выходы соседних блоков очень похожи, и~удаляют блоки целиком. Но выбирают их не по мере, а~прямой проверкой: на калибровочном корпусе пробуют удалить каждый оставшийся блок, оставляют вариант с~наименьшими потерями и~повторяют. Если $S_i$~--- множество уже удалённых блоков, $f^{(-S)}$~--- модель без блоков $S$, а~$\mathcal L_{\mathcal C}$~--- NLL \eqref{eq:nll} на калибровочной выборке, то
+\[
+S_0=\varnothing,\qquad
+S_{i+1} = S_i\cup\Bigl\{\operatorname*{arg\,min}_{\ell\notin S_i}\mathcal L_{\mathcal C}\bigl(f^{(-S_i\cup\{\ell\})}\bigr)\Bigr\}.
+\]
+Повторный выбор нужен, потому что после удаления одного блока важность остальных меняется. На шаге $i$ проверяются $L-i$ блоков, поэтому для удаления $k$ блоков нужно
+\[
+\sum_{i=0}^{k-1}(L-i) = kL - \frac{k(k-1)}{2}
+\]
+прогонов калибровочного корпуса. Для 16 блоков из 80 это $1280-120=1160$ прогонов. Метод проверялся на OPT и~LLaMA-2 и~сравнивался с~прунингом весов. По их измерениям удаление блоков ускоряло генерацию заметно сильнее, чем прунинг весов с~той же долей удалённых параметров. Авторы также объясняют, почему косинусная мера ошибается: маленькое изменение в~раннем блоке может усилиться последующими блоками, и~по одному косинусу этого не видно.
 
-\textbf{Gromov и соавторы.}
-В~\cite{gromov2025deeper} удаляли не отдельные блоки, а группы из $n$ соседних слоёв. Для каждой возможной группы считалось угловое расстояние между представлениями последнего токена на её входе и выходе, и удалялась группа с наименьшим углом. После удаления модель коротко дообучалась (дешёвым способом QLoRA). На моделях LLaMA-2, Qwen, Mistral и других удаление до половины слоёв почти не снижало качество на вопросно-ответных тестах. Интересное наблюдение работы --- лишними чаще оказывались глубокие слои ближе к концу модели. Простое правило «удалить последние слои, кроме самого последнего» после дообучения работало почти так же хорошо, как выбор по углу.
+\textbf{Gromov и~соавторы.}
+В~\cite{gromov2025deeper} удаляли не отдельные блоки, а~группы из $n$ соседних слоёв. Для каждой возможной группы считалось угловое расстояние между представлениями последнего токена $T$ на её входе и~выходе, и~удалялась группа с~наименьшим углом:
+\[
+\ell^* = \operatorname*{arg\,min}_{\ell}\ \frac1\pi\arccos\frac{\langle h_{\ell,T},\,h_{\ell+n,T}\rangle}{\lVert h_{\ell,T}\rVert\,\lVert h_{\ell+n,T}\rVert},
+\]
+то есть удаляются слои с~номерами от $\ell^*+1$ до $\ell^*+n$. После удаления модель коротко дообучалась (дешёвым способом QLoRA). На моделях LLaMA-2, Qwen, Mistral и~других удаление до половины слоёв почти не снижало качество на вопросно-ответных тестах. Интересное наблюдение работы~--- лишними чаще оказывались глубокие слои ближе к~концу модели. Простое правило «удалить последние слои, кроме самого последнего» после дообучения работало почти так же хорошо, как выбор по углу.
 
 \textbf{Shortened LLaMA.}
-Kim и соавторы~\cite{kim2024shortened} сравнили удаление блоков с удалением частей внутри блоков (уменьшением ширины) на LLaMA и Vicuna. Для выбора блоков они пробовали несколько критериев, в том числе оценку Тейлора и перплексию после удаления блока, а качество восстанавливали дообучением. Удаление блоков дало большее ускорение при генерации небольшими пачками, когда видеокарта загружена не полностью. Эта работа показывает, что выбор критерия влияет на результат, но критерии в ней сравниваются по итоговому качеству модели.
+Kim и~соавторы~\cite{kim2024shortened} сравнили удаление блоков с~удалением частей внутри блоков (уменьшением ширины) на LLaMA и~Vicuna. Для выбора блоков они пробовали несколько критериев, а~качество восстанавливали дообучением. Один из критериев~--- оценка Тейлора по весам: для блока $n$ складываются по всем его весам $W^{k,n}_{ij}$ модули произведения веса на градиент,
+\[
+I^{n}_{\text{Taylor}} = \sum_k\sum_i\sum_j\Bigl|\frac{\partial\mathcal L}{\partial W^{k,n}_{ij}}\,W^{k,n}_{ij}\Bigr|.
+\]
+Другой~--- перплексия модели после удаления блока, то есть прямое отключение. В~чистом виде оценка Тейлора считала неважными первые блоки, удаление которых сильно портит модель. На LLaMA-7B при удалении 20\,\% параметров перплексия на WikiText-2 по этому критерию получилась 3631,7. Поэтому авторы ввели вариант Taylor+, в~котором первые четыре и~последние два блока просто не удаляются. С~ним перплексия была 20,2, а~с~критерием по перплексии после удаления блока~--- 17,7. Удаление блоков дало большее ускорение при генерации с~небольшим размером батча, когда видеокарта загружена не полностью. Эта работа показывает, что выбор критерия сильно влияет на результат, но критерии в~ней сравниваются по итоговому качеству модели.
 
 \textbf{IDAP++.}
-Samarin и соавторы~\cite{samarin2025idap,samarin2026idap} предложили метод прореживания из двух этапов: сначала удаляются фильтры внутри слоёв, потом слои целиком. На втором этапе слои упорядочиваются по нормированной дивергенции потока (FD) --- норме изменения, которое вносит слой, делённой на норму входа. Затем кандидаты по очереди заменяются тождественным отображением, модель локально дообучается, и решение об удалении принимается по качеству на валидационной выборке. FD здесь определяет порядок проверок. Если FD хорошо угадывает ненужные слои, нужных проверок меньше. В приложении препринта~\cite{samarin2025idap} есть вариант метода только с удалением слоёв. Насколько сама FD согласуется с вредом от удаления отдельного слоя, в работе не проверялось.
+Samarin и~соавторы~\cite{samarin2025idap,samarin2026idap} предложили метод прунинга из двух этапов: сначала удаляются фильтры внутри слоёв, потом слои целиком. На втором этапе слои упорядочиваются по нормированной дивергенции потока (FD)~--- норме изменения, которое вносит слой, делённой на норму входа (формула \eqref{eq:fd-def}). Затем кандидаты по очереди заменяются тождественным отображением, модель локально дообучается, и~решение об удалении принимается по качеству на валидационной выборке. FD здесь определяет порядок проверок. Если FD хорошо угадывает ненужные слои, нужных проверок меньше. В~приложении препринта~\cite{samarin2025idap} есть вариант метода только с~удалением слоёв. Насколько сама FD согласуется с~вредом от удаления отдельного слоя, в~работе не проверялось.
 
-\textbf{Siddiqui и соавторы.}
-В~\cite{siddiqui2024depth} сравнивали простые меры важности блоков на LLaMA-2 7B и Mistral 7B: косинусное расстояние и относительные $L_1$- и $L_2$-нормы обновления. Удаление по этим ранжированиям давало близкую точность на MMLU, и около 10\,\% блоков удавалось убрать без заметного ухудшения. Относительная $L_2$-норма обновления по смыслу почти совпадает с FD.
+\textbf{Siddiqui и~соавторы.}
+В~\cite{siddiqui2024depth} сравнивали простые меры важности блоков на LLaMA-2 7B и~Mistral 7B: косинусное расстояние и~относительные $L_1$- и~$L_2$-нормы обновления
+\[
+r^{(p)}_{\ell} = \frac{\lVert h_{\ell,t} - h_{\ell-1,t}\rVert_p}{\lVert h_{\ell-1,t}\rVert_p},\qquad p\in\{1,2\},
+\]
+усреднённые по токенам. Удаление по этим ранжированиям давало близкую точность на MMLU, и~около 10\,\% блоков удавалось убрать без заметного ухудшения. Относительная $L_2$-норма обновления по смыслу почти совпадает с~FD.
 
-\textbf{Curth и соавторы.}
-В~\cite{curth2026depth} относительная $L_2$-норма обновления считалась для нескольких семейств моделей, включая GPT-2 и Pythia, на последнем токене и в среднем по токенам. Но служила она для описания того, как модель использует глубину в задаче рассуждения о родственных отношениях. Мерой важности для удаления её там не считали.
+\textbf{Curth и~соавторы.}
+В~\cite{curth2026depth} относительная $L_2$-норма обновления считалась для нескольких семейств моделей, включая GPT-2 и~Pythia, на последнем токене и~в~среднем по токенам. Но служила она для описания того, как модель использует глубину в~задаче рассуждения о~родственных отношениях. Мерой важности для удаления её там не считали.
 
-\textbf{Lemoi и соавторы.}
-В~\cite{lemoi2026jacobian} предложено учитывать, как изменение в блоке дойдёт до выхода. Представления переносятся к выходу модели предобученной линзой Якоби, и уже после переноса считаются варианты BI и величины обновления. Перплексия после отключения каждого блока в этой работе используется, чтобы качественно объяснить, какие блоки удаляет каждая мера.
+\textbf{Lemoi и~соавторы.}
+В~\cite{lemoi2026jacobian} предложено учитывать, как изменение в~блоке дойдёт до выхода. Представления переносятся к~выходу модели предобученной линзой Якоби, и~уже после переноса считаются варианты BI и~величины обновления. Перплексия после отключения каждого блока в~этой работе используется, чтобы качественно объяснить, какие блоки удаляет каждая мера.
 
 \textbf{Что объединяет эти работы.}
-Во всех работах выбор блоков опирается либо на прямое отключение (SLEB, частично IDAP++), либо на дешёвую меру (ShortGPT, Gromov, Siddiqui). Прямое отключение надёжно, но требует прогона на каждый блок-кандидат: для модели из 32 блоков только первый шаг SLEB --- это 32 прогона калибровки. Мера считается за один прогон, но может ошибаться. Чем лучше мера угадывает реальный вред, тем дешевле и надёжнее весь метод.
+Во всех работах выбор блоков опирается либо на прямое отключение (SLEB, частично IDAP++), либо на дешёвую меру (ShortGPT, Gromov, Siddiqui). Прямое отключение надёжно, но требует прогона на каждый блок-кандидат: для модели из 32 блоков только первый шаг SLEB~--- это 32 прогона калибровки. Мера считается за один прогон, но может ошибаться. Чем лучше мера угадывает реальный вред, тем дешевле и~надёжнее весь метод.
 
+\FloatBarrier
 \subsection{Меры важности блоков}
+\label{sec:measures}
 
-Меры удобно разделить на три группы: локальные, которые смотрят только на вход и выход блока; градиентные, которые смотрят на отклик потерь; и меры, переносящие изменение к выходу модели. Ниже $u$ и $v$ --- векторы одного токена на входе и выходе блока: $u = h_{\ell-1,t}$, $v = h_{\ell,t}$.
+Меры удобно разделить на три группы: локальные, которые смотрят только на вход и~выход блока; градиентные, которые смотрят на отклик потерь; и~меры, переносящие изменение к~выходу модели. Ниже $u$ и~$v$~--- векторы одного токена на входе и~выходе блока: $u = h_{\ell-1,t}$, $v = h_{\ell,t}$ (рис.~\ref{fig:measures}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=stealth, scale=1.3, font=\small]
+\draw[->, thick] (0,0) -- (3,0) node[below right] {$u$};
+\draw[->, thick] (0,0) -- (3.4,1.6) node[above right] {$v$};
+\draw[->, thick, gray] (3,0) -- (3.4,1.6) node[midway, right] {$v-u$};
+\draw (0.9,0) arc (0:25.2:0.9);
+\node at (1.2,0.24) {$\theta$};
+\end{tikzpicture}
+\caption{Вход $u$ и~выход $v$ блока для одного токена. BI зависит только от угла $\theta$, а~FD и~Relative Magnitude~--- от длины поправки $v-u$, делённой на длину входа или выхода}
+\label{fig:measures}
+\end{figure}
 
 \textbf{Block Influence.}
-BI из ShortGPT~\cite{men2025shortgpt} --- единица минус косинус между входом и выходом, в среднем по токенам:
-\[
+BI из ShortGPT~\cite{men2025shortgpt}~--- единица минус косинус между входом и~выходом, в~среднем по токенам:
+\begin{equation}
 \mathrm{BI}_\ell = 1 - \operatorname*{mean}_t \cos(u, v),\qquad
 \cos(u,v) = \frac{\langle u, v\rangle}{\lVert u\rVert\,\lVert v\rVert}.
-\]
-Если блок не поворачивает векторы, косинус равен 1 и BI равен 0. Если поворачивает на прямой угол, BI равен 1. Длина векторов в формулу не входит: при $v = 2u$ BI равен нулю, хотя блок удвоил вектор.
+\label{eq:bi-def}
+\end{equation}
+Если блок не поворачивает векторы, косинус равен 1 и~BI равен 0. Если поворачивает на прямой угол, BI равен 1. Длина векторов в~формулу не входит: при $v = 2u$ BI равен нулю, хотя блок удвоил вектор.
 
 \textbf{Угловое расстояние.}
-Gromov и соавторы~\cite{gromov2025deeper} используют угол $\frac1\pi\arccos\cos(u,v)$ между векторами на концах группы слоёв. Угол и косинус связаны монотонно, так что по сути это та же мера, что BI. Отличие в другом: берётся только последний токен (из-за причинной маски только его вектор зависит от всего текста), и сравниваются не соседние слои, а концы группы.
+Gromov и~соавторы~\cite{gromov2025deeper} используют угол
+\[
+d(u,v) = \frac1\pi\arccos\cos(u,v)
+\]
+между векторами на концах группы слоёв. Угол и~косинус связаны монотонно, так что по сути это та же мера, что BI. Отличие в~другом: берётся только последний токен (из-за каузальной маски только его вектор зависит от всего текста), и~сравниваются не соседние слои, а~концы группы.
 
 \textbf{Relative Magnitude.}
-В ShortGPT~\cite{men2025shortgpt} для сравнения приводится ещё одна мера --- норма обновления, делённая на норму выхода: $\lVert v - u\rVert / \lVert v\rVert$. Она уже реагирует на изменение длины.
+В~ShortGPT~\cite{men2025shortgpt} для сравнения приводится ещё одна мера~--- норма обновления, делённая на норму выхода:
+\[
+\mathrm{RM}_\ell = \frac{\lVert v - u\rVert}{\lVert v\rVert}.
+\]
+Она уже реагирует на изменение длины.
 
 \textbf{Дивергенция потока.}
-FD из IDAP++~\cite{samarin2025idap,samarin2026idap} --- норма обновления, делённая на норму входа:
-\[
+FD из IDAP++~\cite{samarin2025idap,samarin2026idap}~--- норма обновления, делённая на норму входа:
+\begin{equation}
 \mathrm{FD}_\ell = \frac{\lVert H_\ell - H_{\ell-1}\rVert}{\lVert H_{\ell-1}\rVert + \varepsilon}.
-\]
-Нормы берутся по всему фрагменту, а $\varepsilon$ защищает от деления на ноль. FD видит и поворот, и изменение длины. При $v = 2u$ получается $\lVert u\rVert/\lVert u\rVert = 1$, а при повороте на прямой угол без изменения длины --- $\sqrt2\approx1{,}41$. От Relative Magnitude FD отличается только знаменателем: норма входа вместо нормы выхода. Относительные нормы из~\cite{siddiqui2024depth,curth2026depth} устроены так же, но считаются по отдельным токенам.
+\label{eq:fd-def}
+\end{equation}
+Нормы берутся по всему фрагменту, а~$\varepsilon$ защищает от деления на ноль. FD видит и~поворот, и~изменение длины. При $v = 2u$ получается $\lVert u\rVert/\lVert u\rVert = 1$, а~при повороте на прямой угол без изменения длины~--- $\lVert v-u\rVert = \sqrt{\lVert u\rVert^2+\lVert v\rVert^2} = \sqrt2\,\lVert u\rVert$, то есть FD $\approx1{,}41$. От Relative Magnitude FD отличается только знаменателем: норма входа вместо нормы выхода. Относительные нормы из~\cite{siddiqui2024depth,curth2026depth} устроены так же, но считаются по отдельным токенам.
 
 \textbf{Оценка Тейлора.}
-Molchanov и соавторы~\cite{molchanov2019importance} предложили приближать изменение потерь при удалении нейрона или фильтра через градиент. Идея такая: умножим выход компонента на коэффициент $g$, равный единице. Удаление --- это переход $g: 1\to 0$, и изменение потерь приближается первым членом ряда Тейлора: $\mathcal L(0) - \mathcal L(1) \approx -\partial\mathcal L/\partial g$. Производные по всем коэффициентам дают один обратный проход. В оригинале оценка возводится в квадрат, так что знак теряется. Авторы также предупреждают, что для коэффициента, общего для большой группы параметров, градиент в обученной модели может быть близок к нулю и плохо отражать важность. Блок трансформера --- как раз такая большая группа, поэтому работает ли оценка Тейлора для блоков, нужно проверять.
+Molchanov и~соавторы~\cite{molchanov2019importance} предложили приближать изменение потерь при удалении нейрона или фильтра через градиент. Идея такая: умножим выход компонента на коэффициент $g$, равный единице. Удаление~--- это переход $g: 1\to 0$, и~изменение потерь приближается первым членом ряда Тейлора:
+\[
+\mathcal L(g=0) - \mathcal L(g=1) \approx \frac{\partial\mathcal L}{\partial g}\Big|_{g=1}\cdot(0-1) = -\frac{\partial\mathcal L}{\partial g}\Big|_{g=1}.
+\]
+Производные по всем коэффициентам дают один обратный проход. В~оригинале оценка возводится в~квадрат, так что знак теряется. Авторы также предупреждают, что для коэффициента, общего для большой группы параметров, градиент в~обученной модели может быть близок к~нулю и~плохо отражать важность. Блок трансформера~--- как раз такая большая группа, а~пример Kim и~соавторов~\cite{kim2024shortened} показывает, что градиентная оценка для блоков может сильно ошибаться. Поэтому работает ли оценка Тейлора для блоков, нужно проверять.
 
-\textbf{Перенос к выходу.}
-Локальные меры не знают, что происходит с изменением дальше по сети. Lemoi и соавторы~\cite{lemoi2026jacobian} переносят представления к выходу линзой Якоби. Похожая идея --- линзы, которые переводят промежуточные представления сразу в распределение следующего токена~\cite{belrose2023tuned}. Такие меры учитывают путь к выходу, но требуют отдельно обучить линзу.
+\textbf{Перенос к~выходу.}
+BI, угол, Relative Magnitude и~FD~--- локальные меры: они сравнивают только вход и~выход самого блока. Но для ответа важно не то, насколько блок изменил вектор, а~то, как это изменение скажется на логитах. Пример: пусть вектор двумерный, $h = (1, 0)$, а~выходной слой читает только первую координату, $z = 3h^{(1)}$. Блок A добавляет к~вектору $(0, 5)$: FD равен 5, BI около $0{,}8$, а~логит остаётся равным 3. Блок B добавляет $(0{,}3,\ 0)$: FD равен $0{,}3$, BI равен нулю, а~логит становится $3{,}9$. Локальные меры сочтут важным блок A, хотя на выход влияет только B. В~настоящей сети к~этому добавляется то, что следующие блоки могут погасить изменение, сделанное раньше.
 
-Сводка мер приведена в табл.~\ref{tab:approaches}.
+Простейший способ учесть выход~--- logit lens: применить выходной слой модели \eqref{eq:logits} прямо к~вектору после блока $\ell$, как будто этот блок последний,
+\[
+p_\ell = \mathrm{softmax}\bigl(\mathrm{Norm}(h_{\ell,t})\,W_U\bigr),
+\]
+и~измерять вклад блока тем, насколько он меняет это распределение, то есть насколько отличаются $p_{\ell-1}$ и~$p_\ell$. В~примере выше блок A не изменит $p_\ell$, а~блок B изменит. Но блоки после $\ell$ здесь не учитываются, а~векторы ранних слоёв выходной слой читает плохо. Поэтому tuned lens~\cite{belrose2023tuned} сначала пропускает вектор через обученное для каждого блока линейное преобразование:
+\[
+p_\ell = \mathrm{softmax}\bigl(\mathrm{Norm}(h_{\ell,t}A_\ell + c_\ell)\,W_U\bigr),
+\]
+где $A_\ell$ и~$c_\ell$ подбираются так, чтобы $p_\ell$ было близко к~выходу всей модели.
+
+Lemoi и~соавторы~\cite{lemoi2026jacobian} переносят к~выходу не сам вектор, а~изменение, которое внёс блок. Для этого служит якобиан
+\[
+J_\ell = \frac{\partial h_{L,t}}{\partial h_{\ell,t}} \in \mathbb R^{d\times d}:
+\]
+если на выходе блока $\ell$ сдвинуть вектор на малое $\delta$, то на выходе последнего блока он сдвинется примерно на $J_\ell\,\delta$. Изменение блока $\delta_{\ell,t} = h_{\ell,t} - h_{\ell-1,t}$ переносится в~$J_\ell\,\delta_{\ell,t}$, и~BI считается уже по перенесённым векторам (мера J-BI). Если следующие блоки гасят изменение, то $J_\ell\,\delta_{\ell,t}\approx 0$ и~блок получает низкую оценку. Считать якобиан на каждом токене дорого, поэтому отображение для каждого слоя строится заранее (линза Якоби) и~затем переиспользуется. На Qwen3-8B, Llama-3.1-8B и~Gemma-3-12B выбор блоков по J-BI дал точность после удаления до 19 пунктов выше, чем по BI.
+
+Оценка Тейлора учитывает путь к~выходу без обучения линз. Если коэффициент $g_\ell$ умножает изменение блока $\delta_{\ell,t}$, то
+\[
+-\frac{\partial\mathcal L}{\partial g_\ell}\Big|_{g_\ell=1} = -\sum_t\Bigl\langle \frac{\partial\mathcal L}{\partial h_{\ell,t}},\,\delta_{\ell,t}\Bigr\rangle,
+\]
+а~градиент $\partial\mathcal L/\partial h_{\ell,t}$ уже учитывает все блоки после $\ell$ и~выходной слой. По сути это тот же перенос к~выходу, только сразу до потерь, и~считается он одним обратным проходом. Поэтому в~работе локальные FD и~BI сравниваются ещё и~с~оценкой Тейлора.
+
+Сводка мер приведена в~табл.~\ref{tab:approaches}.
 
 \begin{table}[ht]
 \centering
 \small
 \caption{Меры важности блоков}
 \label{tab:approaches}
+\hyphenpenalty=10000\exhyphenpenalty=10000
 \begin{tabular}{@{}>{\RaggedRight}p{0.22\textwidth}>{\RaggedRight}p{0.28\textwidth}>{\RaggedRight}p{0.18\textwidth}>{\RaggedRight}p{0.24\textwidth}@{}}
 \hline
 \textbf{Мера} & \textbf{Что измеряет} & \textbf{Стоимость} & \textbf{Ограничения} \\
 \hline
-BI~\cite{men2025shortgpt}, угол~\cite{gromov2025deeper} & Поворот векторов & Один прямой проход & Не видит длину и путь к выходу \\
-Relative Magnitude~\cite{men2025shortgpt} & Обновление относительно выхода & Один прямой проход & Не видит путь к выходу \\
-FD~\cite{samarin2025idap}, относительные нормы~\cite{siddiqui2024depth} & Обновление относительно входа & Один прямой проход & Не видит путь к выходу \\
-Оценка Тейлора~\cite{molchanov2019importance} & Линейный прогноз роста потерь & Прямой и обратный проходы & Удаление блока --- большое изменение \\
-Линза Якоби~\cite{lemoi2026jacobian} & Изменение после переноса к выходу & Прямой проход и линза & Нужно обучить линзу \\
+BI~\cite{men2025shortgpt}, угол~\cite{gromov2025deeper} & Поворот векторов & Один прямой проход & Не видит длину и~путь к~выходу \\
+Relative Magnitude~\cite{men2025shortgpt} & Обновление относительно выхода & Один прямой проход & Не видит путь к~выходу \\
+FD~\cite{samarin2025idap}, относительные нормы~\cite{siddiqui2024depth} & Обновление относительно входа & Один прямой проход & Не видит путь к~выходу \\
+Оценка Тейлора~\cite{molchanov2019importance} & Линейный прогноз роста потерь & Прямой и~обратный проходы & Удаление блока~--- большое изменение \\
+Линза Якоби~\cite{lemoi2026jacobian} & Изменение после переноса к~выходу & Прямой проход и~линза & Нужно обучить линзу \\
 Прямое отключение~\cite{song2024sleb} & Реальный рост потерь & Проход на каждый блок & Самое дорогое \\
 \hline
 \end{tabular}
 \end{table}
 
+\FloatBarrier
 \subsection{Как проверяют меры}
 
 Меры можно проверять двумя способами.
 
 \textbf{По качеству после удаления.}
-Удаляют несколько блоков с наименьшей мерой и смотрят на качество модели на тестах. Так сравнивают меры в ShortGPT, SLEB, IDAP++ и у Siddiqui и соавторов~\cite{men2025shortgpt,song2024sleb,samarin2025idap,siddiqui2024depth}. Это отвечает на практический вопрос, но плохо показывает, где именно мера ошибается. Две меры могут выбрать разные блоки и прийти к похожему качеству. Или мера может правильно найти три лишних блока и ошибиться с четвёртым, и по итоговому числу это не будет видно. Кроме того, после удаления нескольких блоков их эффекты складываются не просто, а дообучение ещё сильнее размывает вклад самой меры.
+Удаляют несколько блоков с~наименьшей мерой и~смотрят на качество модели на тестах. Так сравнивают меры в~ShortGPT, SLEB, IDAP++ и~у~Siddiqui и~соавторов~\cite{men2025shortgpt,song2024sleb,samarin2025idap,siddiqui2024depth}. Это отвечает на практический вопрос, но плохо показывает, где именно мера ошибается. Две меры могут выбрать разные блоки и~прийти к~похожему качеству. Или мера может правильно найти три лишних блока и~ошибиться с~четвёртым, и~по итоговому числу это не будет видно. Кроме того, после удаления нескольких блоков их эффекты складываются не просто, а~дообучение ещё сильнее размывает вклад самой меры.
 
-\textbf{По согласию с поодиночным отключением.}
-Каждый блок отключают отдельно, измеряют рост потерь и сравнивают ранжирование блоков по мере с ранжированием по росту потерь. Molchanov и соавторы~\cite{molchanov2019importance} так проверяли меры для нейронов и фильтров свёрточных сетей: считали корреляцию Спирмена между мерой и реальным изменением потерь при удалении каждого компонента. Для блоков языковых моделей поодиночное отключение рассматривалось в ShortGPT и у Lemoi и соавторов~\cite{men2025shortgpt,lemoi2026jacobian}. Но меры сравнивались с ним только визуально, по графикам, без числа, которое показывало бы степень согласия.
+\textbf{По согласию с~поодиночным отключением.}
+Каждый блок отключают отдельно, измеряют рост потерь и~сравнивают ранжирование блоков по мере с~ранжированием по росту потерь. Molchanov и~соавторы~\cite{molchanov2019importance} так проверяли меры для нейронов и~фильтров свёрточных сетей: считали корреляцию Спирмена между мерой и~реальным изменением потерь при удалении каждого компонента. Для блоков языковых моделей поодиночное отключение рассматривалось в~ShortGPT и~у~Lemoi и~соавторов~\cite{men2025shortgpt,lemoi2026jacobian}. Но меры сравнивались с~ним только визуально, по графикам, без числа, которое показывало бы степень согласия.
 
 \textbf{Корреляция Спирмена.}
-Значения меры и значения роста потерь по отдельности заменяются рангами: наименьшее получает ранг 1, следующее 2 и так далее. Затем считается обычная корреляция между двумя рядами рангов. Если совпадений нет, её можно посчитать и по формуле
+Значения меры и~значения роста потерь по отдельности заменяются рангами: наименьшее получает ранг 1, следующее 2 и~так далее. Затем считается обычная корреляция между двумя рядами рангов. Если совпадений нет, её можно посчитать и~по формуле
 \[
 \rho = 1 - \frac{6\sum_\ell r_\ell^2}{L(L^2-1)},
 \]
-где $r_\ell$ --- разность рангов блока $\ell$ по мере и по росту потерь. Корреляция равна 1, если порядок блоков совпадает полностью, $-1$, если он обратный, и около 0, если связи нет. Важен только порядок, а не сами значения, поэтому меры с разными шкалами (FD, BI, оценка Тейлора) можно сравнивать напрямую.
+где $r_\ell$~--- разность рангов блока $\ell$ по мере и~по росту потерь. Корреляция равна 1, если порядок блоков совпадает полностью, $-1$, если он обратный, и~около 0, если связи нет. Важен только порядок, а~не сами значения, поэтому меры с~разными шкалами (FD, BI, оценка Тейлора) можно сравнивать напрямую.
 
-Пример на пяти блоках приведён в табл.~\ref{tab:spearman}, числа выдуманы. Разности рангов равны $-1, 0, -1, 1, 1$, сумма их квадратов равна 4, и $\rho = 1 - 6\cdot4/(5\cdot24) = 0{,}8$. Блок с наименьшей оценкой (блок 2) и на деле оказался наименее важным.
+Пример на пяти блоках приведён в~табл.~\ref{tab:spearman} и~на рис.~\ref{fig:spearman}, числа выдуманы. Разности рангов равны $-1, 0, -1, 1, 1$, сумма их квадратов равна 4, и~$\rho = 1 - 6\cdot4/(5\cdot24) = 0{,}8$. Блок с~наименьшей оценкой (блок 2) и~на деле оказался наименее важным.
 
 \begin{table}[ht]
 \centering
@@ -218,16 +823,41 @@ FD~\cite{samarin2025idap}, относительные нормы~\cite{siddiqui2
 \end{tabular}
 \end{table}
 
-Корреляция показывает согласие по всем блокам сразу. На практике же чаще важен один вопрос: безвреден ли блок, который мера считает самым ненужным. Поэтому полезно смотреть и на рост потерь после удаления этого блока и сравнивать его с лучшим возможным выбором и со случайным.
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[>=stealth, scale=0.8, font=\small]
+\draw[gray!40] (1,1) grid (5,5);
+\draw[->] (0.5,0.5) -- (5.6,0.5) node[right] {ранг меры};
+\draw[->] (0.5,0.5) -- (0.5,5.6) node[above] {ранг потерь};
+\foreach \k in {1,...,5} {
+  \node[below] at (\k,0.5) {$\k$};
+  \node[left] at (0.5,\k) {$\k$};
+}
+\draw[dashed] (1,1) -- (5,5);
+\foreach \x/\y/\b in {4/5/1, 1/1/2, 2/3/3, 3/2/4, 5/4/5} {
+  \fill (\x,\y) circle (2.5pt);
+  \node[above left, font=\scriptsize] at (\x,\y) {\b};
+}
+\end{tikzpicture}
+\caption{Ранги блоков из табл.~\ref{tab:spearman}. Если порядок по мере совпадает с~порядком по росту потерь, все точки лежат на пунктирной диагонали. Подписи у~точек~--- номера блоков}
+\label{fig:spearman}
+\end{figure}
 
-\subsection{Спор о длине векторов}
+Корреляция показывает согласие по всем блокам сразу. На практике же чаще важен один вопрос: безвреден ли блок, который мера считает самым ненужным. Поэтому полезно смотреть и~на рост потерь после удаления этого блока $\hat\ell = \arg\min_\ell s_\ell$, где $s_\ell$~--- значение меры, и~сравнивать его с~лучшим возможным выбором и~со случайным:
+\[
+\Delta_{\hat\ell}\quad\text{против}\quad \min_\ell \Delta_\ell\quad\text{и}\quad \frac1L\sum_{\ell=1}^L\Delta_\ell.
+\]
+В~примере из табл.~\ref{tab:spearman} мера выбирает блок 2 с~ростом потерь 0,02. Это и~есть лучший выбор, а~случайный блок в~среднем дал бы $(0{,}90+0{,}02+0{,}08+0{,}05+0{,}40)/5=0{,}29$.
+
+\FloatBarrier
+\subsection{Спор о~длине векторов}
 \label{sec:norm}
 
-Главное различие между BI и FD --- учитывается ли длина векторов. В пользу косинусных мер есть простой довод: перед каждой подсетью стоит нормализация, она убирает длину, значит, подсеть видит только направление, и мерить нужно поворот.
+Главное различие между BI и~FD~--- учитывается ли длина векторов. В~пользу косинусных мер есть простой довод: перед каждой подсетью стоит нормализация, она убирает длину, значит, подсеть видит только направление, и~мерить нужно поворот.
 
-У этого довода есть слабое место. Нормализуется вход подсети, а сам остаточный поток остаётся ненормализованным. Следующие блоки прибавляют свои обновления к $H_\ell$, и то, насколько сильно они повернут сумму, зависит от длины $H_\ell$. Это видно на рис.~\ref{fig:length}. Пусть вектор токена равен $(2, 0)$, и следующий блок прибавляет к нему обновление $(0, 1)$. Сумма повернётся на угол $\arctan(1/2)\approx 27^\circ$. Если же блок $\ell$ перед этим удвоил вектор до $(4, 0)$, то то же обновление повернёт сумму только на $\arctan(1/4)\approx 14^\circ$. Значит, изменение длины в блоке $\ell$ влияет на то, насколько сильно последующие блоки смогут изменить представление, даже если сам блок $\ell$ ничего не повернул. BI такое изменение не заметит, а FD заметит.
+У~этого довода есть слабое место. Нормализуется вход подсети, а~сам остаточный поток остаётся ненормализованным. Следующие блоки прибавляют свои обновления к~$H_\ell$, и~то, насколько сильно они повернут сумму, зависит от длины $H_\ell$. Если обновление $F$ перпендикулярно вектору $h$, сумма поворачивается на угол $\arctan(\lVert F\rVert/\lVert h\rVert)$, и~чем длиннее $h$, тем этот угол меньше. Это видно на рис.~\ref{fig:length}. Пусть вектор токена равен $(2, 0)$, и~следующий блок прибавляет к~нему обновление $(0, 1)$. Сумма повернётся на угол $\arctan(1/2)\approx 27^\circ$. Если же блок $\ell$ перед этим удвоил вектор до $(4, 0)$, то то же обновление повернёт сумму только на $\arctan(1/4)\approx 14^\circ$. Значит, изменение длины в~блоке $\ell$ влияет на то, насколько сильно последующие блоки смогут изменить представление, даже если сам блок $\ell$ ничего не повернул. BI такое изменение не заметит, а~FD заметит.
 
-\begin{figure}[ht]
+\begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[>=stealth, scale=1.1]
 \draw[->, thick] (0,0) -- (2,0) node[midway, below, font=\small] {$(2,0)$};
@@ -246,16 +876,17 @@ FD~\cite{samarin2025idap}, относительные нормы~\cite{siddiqui2
 \node[font=\small] at (1.55,0.18) {$14^\circ$};
 \node[font=\small] at (2,-0.8) {после удвоения};
 \end{tikzpicture}
-\caption{Одно и то же обновление $(0,1)$ поворачивает длинный вектор слабее, чем короткий. Пунктир --- сумма}
+\caption{Одно и~то же обновление $(0,1)$ поворачивает длинный вектор слабее, чем короткий. Пунктир~--- сумма}
 \label{fig:length}
 \end{figure}
 
-Какой из двух доводов важнее на практике, из теории не следует. Нормализация действительно скрывает длину от самой подсети, но длина остаточного потока влияет на вклад всех последующих блоков. Это можно проверить, сопоставив BI и FD с реальным эффектом отключения на одних и тех же блоках. Если FD согласуется с эффектом заметно лучше, значит, длина векторов несёт полезную информацию.
+Какой из двух доводов важнее на практике, из теории не следует. Нормализация действительно скрывает длину от самой подсети, но длина остаточного потока влияет на вклад всех последующих блоков. Это можно проверить, сопоставив BI и~FD с~реальным эффектом отключения на одних и~тех же блоках. Если FD согласуется с~эффектом заметно лучше, значит, длина векторов несёт полезную информацию.
 
+\FloatBarrier
 \subsection{Выводы по главе}
 
-Блоки трансформера можно удалять, потому что каждый из них прибавляет к остаточному потоку поправку, и без неё поток проходит дальше. Среди методов сжатия удаление блоков выделяется тем, что напрямую сокращает время генерации и не требует специального оборудования. Многие блоки больших моделей почти не нужны, но результат сильно зависит от выбора.
+Блоки трансформера можно удалять, потому что каждый из них прибавляет к~остаточному потоку поправку, и~без неё поток проходит дальше. Среди методов сжатия удаление блоков выделяется тем, что напрямую сокращает время генерации и~не требует специального оборудования. Многие блоки больших моделей почти не нужны, но результат сильно зависит от выбора.
 
-Выбирают блоки либо прямым отключением, что дорого, либо по дешёвой мере важности. Локальные меры BI и FD различаются тем, учитывают ли они изменение длины векторов. Оценка Тейлора учитывает путь к выходу, но опирается на линейное приближение и для блоков не проверялась.
+Выбирают блоки либо прямым отключением, что дорого, либо по дешёвой мере важности. Локальные меры BI и~FD различаются тем, учитывают ли они изменение длины векторов. Оценка Тейлора учитывает путь к~выходу, но опирается на линейное приближение, и~для блоков она уже давала сильные ошибки.
 
-Меры обычно сравнивают по качеству после удаления нескольких блоков. Насколько каждая мера согласуется с вредом от отключения отдельного блока, для FD, BI и оценки Тейлора на одних и тех же блоках количественно не проверялось. Остаётся открытым и вопрос, важна ли длина векторов. Эти вопросы решаются в следующих главах.
+Меры обычно сравнивают по качеству после удаления нескольких блоков. Насколько каждая мера согласуется с~вредом от отключения отдельного блока, для FD, BI и~оценки Тейлора на одних и~тех же блоках количественно не проверялось. Остаётся открытым и~вопрос, важна ли длина векторов. Эти вопросы решаются в~следующих главах.

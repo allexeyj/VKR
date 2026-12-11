@@ -1,6 +1,33 @@
 \documentclass{includes/Thesis}
 
 \usepackage{amsmath,amssymb}
+\usepackage{placeins}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\makeatletter\setlength{\@fptop}{0pt}\makeatother
+\usetikzlibrary{arrows.meta}
+\definecolor{cemb}{HTML}{F8CECC}
+\definecolor{cattn}{HTML}{FFE6CC}
+\definecolor{cmlp}{HTML}{DAE8FC}
+\definecolor{cnorm}{HTML}{FFF2CC}
+\definecolor{clin}{HTML}{E1D5E7}
+\definecolor{csoft}{HTML}{D5E8D4}
+\definecolor{cblk}{HTML}{F3F3F3}
+\tikzset{
+  arch/.style={>={Stealth[length=2mm]}, font=\small, line width=0.6pt},
+  lyr/.style={draw=black!75, rounded corners=3pt, minimum width=30mm, minimum height=7mm,
+    align=center, inner sep=2pt, execute at begin node={\hyphenpenalty=10000}},
+  emb/.style={lyr, fill=cemb}, attn/.style={lyr, fill=cattn}, mlpc/.style={lyr, fill=cmlp},
+  nrm/.style={lyr, fill=cnorm, minimum height=6mm}, lin/.style={lyr, fill=clin}, smx/.style={lyr, fill=csoft},
+  add/.style={draw=black!75, circle, fill=white, inner sep=0pt, minimum size=4.6mm,
+    path picture={\draw[black!75] (path picture bounding box.north) -- (path picture bounding box.south)
+      (path picture bounding box.west) -- (path picture bounding box.east);}},
+  blk/.style={draw=black!40, fill=cblk, rounded corners=8pt},
+  det/.style={draw=black!45, dashed, rounded corners=6pt},
+}
 \urlstyle{same}
 \brokenpenalty=10000
 \exhyphenpenalty=10000
@@ -31,10 +58,12 @@
 \section{Обзор литературы}
 \input{parts/review}
 
+\FloatBarrier
 \clearpage
 \section{Постановка задачи}
 \input{parts/problem}
 
+\FloatBarrier
 \clearpage
 \phantomsection
 \addcontentsline{toc}{section}{Список использованных источников}
